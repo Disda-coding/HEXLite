@@ -38,6 +38,9 @@ pub struct Settings {
     /// 用户最后一次拖到的绝对位置（物理像素），gear_pinned 为 true 时生效
     pub gear_pos_x: i32,
     pub gear_pos_y: i32,
+    /// 出装窗底色不透明度（0.30~1.00）：数值越小越透，能透出游戏画面。
+    /// 压在游戏右上角，太黑会挡视野；控制台「出装窗透明度」可调。
+    pub gear_alpha: f64,
     /// 调试：保存裁剪图到目录
     pub debug_dir: Option<PathBuf>,
     /// 用卡牌检测器自动定位三张卡（本机有 own-card-detector.onnx 时生效），关闭则用固定坐标
@@ -83,6 +86,7 @@ impl Default for Settings {
             gear_pinned: false,
             gear_pos_x: 0,
             gear_pos_y: 0,
+            gear_alpha: 0.55,
             debug_dir: None,
             use_detector: true,
             capture_backend: "wgc".into(),

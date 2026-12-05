@@ -152,6 +152,36 @@ pub fn run() -> Result<()> {
             pipeline::prewarm_overlay(app.handle());
             pipeline::create_gear(app.handle())?;
             picker::create_picker(app.handle())?;
+
+            // ---- 系统托盘：点窗口 X 只是收进托盘，真正退出走托盘右键「退出」----
+            let tray_show = tauri::menu::MenuItemBuilder::with_id("tray-show", "打开控制台").build(app)?;
+            let tray_quit = tauri::menu::MenuItemBuilder::with_id("tray-quit", "退出 HexLite").build(app)?;
+            let tray_menu = tauri::menu::MenuBuilder::new(app)
+                .items(&[&tray_show, &tray_quit])
+                .build()?;
+            let mut tray = tauri::tray::TrayIconBuilder::with_id("hexlite-tray")
+                .tooltip("HexLite · 符文速查台")
+                .menu(&tray_menu)
+                // 左键单击直接唤回控制台，右键才弹菜单（和常见 Windows 托盘习惯一致）
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, ev| match ev.id().as_ref() {
+                    "tray-show" => show_main_window(app),
+                    "tray-quit" => quit_app(app),
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, ev| {
+                    if let tauri::tray::TrayIconEvent::Click {
+                        button: tauri::tray::MouseButton::Left,
+                        ..
+                    } = ev
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray = tray.icon(icon.clone());
+            }
+            tray.build(app)?;
             // 调试/自测：--picker-preview 启动后直接把浮层亮出来
             if std::env::args().any(|a| a == "--picker-preview") {
                 let h = app.handle().clone();
@@ -264,26 +294,13 @@ pub fn run() -> Result<()> {
             Ok(())
         })
         .on_window_event(|window, event| {
-            // 关主窗口 = 退出整个程序：浮窗/出装窗是独立窗口，
-            // 不处理的话主窗关了进程还活着，后台仍在截屏识别。
-            if let tauri::WindowEvent::CloseRequested { .. } = event {
+            // 点 X 默认收进托盘：进程继续跑，识别/浮层不受影响。
+            // 真正退出走托盘右键「退出 HexLite」。
+            if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
-                    let app = window.app_handle();
-                    for label in ["overlay", "gear", "picker"] {
-                        if let Some(w) = app.get_webview_window(label) {
-                            let _ = w.hide();
-                        }
-                    }
-                    {
-                        let state = app.state::<Shared>();
-                        let guard = state.engine.lock();
-                        if let Ok(mut e) = guard {
-                            e.enabled = false;
-                            e.overlay_visible = false;
-                        }
-                    }
-                    log::info!("主窗口关闭，退出进程");
-                    app.exit(0);
+                    api.prevent_close();
+                    let _ = window.hide();
+                    log::info!("主窗口关闭 → 收进托盘，进程继续运行");
                 }
             }
         })
@@ -350,6 +367,33 @@ fn ui_debug(state: tauri::State<'_, Shared>, msg: String) {
 #[tauri::command]
 fn gear_fit(app: tauri::AppHandle, h: f64) {
     pipeline::gear_fit(&app, h);
+}
+
+/// 从托盘唤回控制台窗口（左键单击托盘图标，或菜单「打开控制台」）
+fn show_main_window(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.show();
+        let _ = w.unminimize();
+        let _ = w.set_focus();
+    }
+}
+
+/// 真正退出：停识别、收起所有浮窗，再结束进程。
+/// 只有托盘右键「退出 HexLite」走到这里；窗口 X 是收进托盘，不会退出。
+fn quit_app(app: &tauri::AppHandle) {
+    for label in ["main", "overlay", "gear", "picker"] {
+        if let Some(w) = app.get_webview_window(label) {
+            let _ = w.hide();
+        }
+    }
+    {
+        let state = app.state::<Shared>();
+        let mut e = state.engine.lock().unwrap_or_else(|p| p.into_inner());
+        e.enabled = false;
+        e.overlay_visible = false;
+    }
+    log::info!("托盘退出，结束进程");
+    app.exit(0);
 }
 
 /// 选人浮层按内容实测高度自适配（页面在布局完成后调用）
@@ -450,7 +494,9 @@ fn get_state(state: tauri::State<'_, Shared>) -> serde_json::Value {
 }
 
 #[tauri::command]
-fn update_settings(state: tauri::State<'_, Shared>, patch: serde_json::Value) -> Result<(), String> {
+fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch: serde_json::Value) -> Result<(), String> {
+    // 透明度改了才推给出装窗，避免每存一次设置就白推一遍
+    let mut push_alpha: Option<f64> = None;
     {
         let mut s = state.settings.lock().unwrap();
         if let Some(v) = patch.get("game_width").and_then(|v| v.as_u64()) {
@@ -510,6 +556,11 @@ fn update_settings(state: tauri::State<'_, Shared>, patch: serde_json::Value) ->
         if let Some(v) = patch.get("gear_offset_y").and_then(|v| v.as_i64()) {
             s.gear_offset_y = v as i32;
         }
+        // 出装窗底色透明度：滑块拖动时会被频繁调用，但只在真变了才下发
+        if let Some(v) = patch.get("gear_alpha").and_then(|v| v.as_f64()) {
+            s.gear_alpha = v.clamp(0.30, 1.0);
+            push_alpha = Some(s.gear_alpha);
+        }
         if let Some(v) = patch.get("custom_rects") {
             if v.is_null() {
                 s.custom_rects = None;
@@ -525,6 +576,9 @@ fn update_settings(state: tauri::State<'_, Shared>, patch: serde_json::Value) ->
         if let Err(e) = s.save() {
             return Err(format!("保存设置失败: {}", e));
         }
+    }
+    if let Some(a) = push_alpha {
+        let _ = app.emit_to("gear", "gear-alpha", a);
     }
     Ok(())
 }

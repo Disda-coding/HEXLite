@@ -22,14 +22,17 @@
   #box{
     display:block;
     /* 内容缩放：Rust 按 game_scale 放大窗口，这里用 zoom 把内容同比例放大。
-       注意不要再写 width:calc(100%/gs) —— zoom 元素里的 100% 已经是「缩放后的
-       包含块」，再除一次就成了双重补偿，内容只占窗口的 1/scale（右侧留白、
-       图标挤在左边、中文名被裁）。直接 100% 即可得到视觉满窗。 */
+       zoom 元素里的 100% 已经是「缩放后的包含块」，宽度直接 100% 即可。
+       高度必须是 auto 而不是 100%：窗口高度由 gear_fit 上报内容高度决定，
+       只要有几 px 余量，height:100% 就会让深色底和右侧金色竖线一直铺到窗口
+       底边，看起来就是「下面多一大块空白」。auto 时多余部分保持透明。 */
     width:100%;
-    height:100%;
+    height:auto;
     zoom:var(--gs,1);
     padding:7px 9px 9px;
-    background:rgba(11,9,7,.9);
+    /* 底色不透明度：由控制台「出装窗透明度」写入 --gear-alpha（默认 0.55），
+       数值越小越透，能透出底下的地形/技能特效 */
+    background:rgba(11,9,7,var(--gear-alpha,.55));
     border-right:3px solid var(--mustard);
     color:var(--paper);
   }

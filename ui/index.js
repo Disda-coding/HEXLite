@@ -647,6 +647,7 @@
     if ($('inDumpOffer')) $('inDumpOffer').checked = s.dump_offer_crops !== false;
     $('inOffset').value = s.overlay_offset_y;
     $('inScale').value = s.overlay_scale;
+    if ($('inGearAlpha')) $('inGearAlpha').value = s.gear_alpha == null ? 0.55 : s.gear_alpha;
   }
 
   /* ---------- HexBox 双信源英雄查询 ---------- */
@@ -1337,7 +1338,24 @@
   $('btnRefresh').onclick = doRefresh;
   $('btnRefresh2').onclick = doRefresh;
 
-  $('btnSave').onclick = async () => {
+  /* 出装窗透明度：输入即生效（防抖 120ms），Rust 保存后推给出装窗实时预览。
+     用事件委托而不是直接绑定，避免脚本先于元素/重复初始化时丢监听。 */
+  let alphaTimer = null;
+  document.addEventListener('input', (e) => {
+    const el = e.target;
+    if (!el || el.id !== 'inGearAlpha') return;
+    clearTimeout(alphaTimer);
+    alphaTimer = setTimeout(() => {
+      const v = Math.min(1, Math.max(0.3, Number(el.value || 0.55)));
+      el.value = v;
+      T.core.invoke('update_settings', { patch: { gear_alpha: v } }).catch(() => {});
+    }, 120);
+  });
+
+  /* 设置即时生效：改完就存，不再需要「记下这些」按钮。
+     用 change 事件（输入完失焦 / 回车、下拉选择、开关切换）收集整份设置落盘，
+     和原来的保存按钮走同一套 patch，避免两处字段长期不同步。 */
+  async function saveAllSettings() {
     const [w, h] = $('selRes').value.split('x').map(Number);
     await T.core.invoke('update_settings', {
       patch: {
@@ -1356,10 +1374,22 @@
         dump_offer_crops: $('inDumpOffer') ? $('inDumpOffer').checked : true,
         overlay_offset_y: Number($('inOffset').value || 24),
         overlay_scale: Number($('inScale').value || 1),
+        gear_alpha: $('inGearAlpha') ? Number($('inGearAlpha').value || 0.55) : 0.55,
       },
     });
     refreshState();
-  };
+  }
+
+  const knobs = $('sec-knobs');
+  if (knobs) {
+    knobs.addEventListener('change', (e) => {
+      // 透明度是滑动/连续输入，走自己的防抖通道，这里跳过避免重复提交
+      if (e.target && e.target.id === 'inGearAlpha') return;
+      saveAllSettings();
+    });
+  }
+  // 兼容：老版本界面若还留着保存按钮
+  if ($('btnSave')) $('btnSave').onclick = saveAllSettings;
 
   $('btnGearReset').onclick = async () => {
     await T.core.invoke('update_settings', { patch: { gear_pinned: false, gear_offset_x: 0, gear_offset_y: 0 } });

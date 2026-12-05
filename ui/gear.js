@@ -6,6 +6,22 @@
   const dlEl = document.getElementById('gDl');
   const metaEl = document.getElementById('gMeta');
   const itsEl = document.getElementById('its');
+  // 底色不透明度：控制台滑块改完由 Rust 下发；页面首次加载主动读一次设置，
+  // 否则事件早于页面就绪就会被丢掉，表现为「拖了没反应，重启才生效」。
+  function applyAlpha(v) {
+    const a = Math.min(1, Math.max(0.3, Number(v)));
+    if (!isFinite(a)) return;
+    document.documentElement.style.setProperty('--gear-alpha', String(a));
+  }
+  if (T && T.core && T.core.invoke) {
+    T.core.invoke('get_state')
+      .then((r) => {
+        const a = r && r.settings && r.settings.gear_alpha;
+        if (a != null) applyAlpha(a);
+      })
+      .catch(() => {});
+  }
+
   let lastSig = '';
   // 内容缩放系数：Rust 按 game_scale 放大窗口，这里用同一个值 zoom 内容。
   // 上报高度时要除以它 —— getBoundingClientRect 在 zoom 下返回的是放大后的值，
@@ -77,18 +93,16 @@
     requestAnimationFrame(fitToContent);
   }
 
-  // 按内容实测高度回报窗口：字体/DPI 不同也不会把中文名或下内边距切掉
+  // 按内容实测高度回报窗口：字体/DPI 不同也不会把中文名或下内边距切掉。
+  // 用 scrollHeight（zoom 下仍是未缩放的 CSS px，直接就是 Rust 要的值），
+  // 不要用 getBoundingClientRect 再除以 gs —— 那样 padding 会被多除一次。
   function fitToContent() {
     if (!T || !T.core || !T.core.invoke) return;
     const box = document.getElementById('box');
     const its = document.getElementById('its');
     if (!box || !its || !its.offsetHeight) return;
-    const br = box.getBoundingClientRect();
-    const ir = its.getBoundingClientRect();
-    const pb = parseFloat(getComputedStyle(box).paddingBottom) || 9;
-    // +1 兜住亚像素取整，避免最后一行字被裁一条边。
-    // 除以 gs：页面是 zoom 过的，量到的是放大后的高度，Rust 会再乘 scale。
-    const need = (Math.ceil(ir.bottom - br.top + pb) + 1) / gs;
+    // +1 兜住亚像素取整，避免最后一行字被裁一条边
+    const need = Math.ceil(box.scrollHeight) + 1;
     try { T.core.invoke('gear_fit', { h: need }); } catch (e) {}
   }
 
@@ -105,7 +119,7 @@
     // need：内容自然高度（图标区底边到面板顶 + 下内边距），用来定窗口高度
     const br = box.getBoundingClientRect();
     const ir = its.getBoundingClientRect();
-    const need = (Math.ceil(ir.bottom - br.top) + 9) / gs;
+    const need = Math.ceil(box.scrollHeight) + 1;
     const msg = `gear-geom[${tag}] inner=${innerWidth}x${innerHeight} dpr=${devicePixelRatio}`
       + ` box=${box.offsetWidth}x${box.offsetHeight} scrollH=${box.scrollHeight}`
       + ` its=${its.offsetWidth}x${its.offsetHeight} line=${its.scrollWidth} need=${need}`;
@@ -123,6 +137,10 @@
       render(p);
     });
     T.event.listen('gear-clear', () => clear());
+    // 控制台调整「出装窗透明度」时实时生效
+    T.event.listen('gear-alpha', (ev) => {
+      applyAlpha(typeof ev.payload === 'string' ? parseFloat(ev.payload) : ev.payload);
+    });
     // 窗口尺寸随游戏分辨率变化时，Rust 下发新的缩放系数（只在变化时发一次）
     T.event.listen('gear-scale', (ev) => {
       const v = typeof ev.payload === 'string' ? parseFloat(ev.payload) : Number(ev.payload);
