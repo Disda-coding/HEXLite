@@ -75,13 +75,15 @@
         const L = layout(c, maxH);
         if (!L) return '';
         const pct = L.dropPct ? (c.wr * 100).toFixed(0) : (c.wr * 100).toFixed(1) + '%';
+        // 百分号单独包一层：小一号、压暗，数字仍按整串宽度量过，只会更宽松不会溢出
+        const pctHtml = L.dropPct ? pct : pct.replace('%', '<em>%</em>');
         const tier = c.tier ? `<i style="font-size:${L.tierFs.toFixed(1)}px">${esc(c.tier)}</i>` : '';
         const top = below > 0 ? bandH + 2 : Math.round(c.h - L.hgt);
         const style =
           `left:${Math.round(c.x + 1)}px;top:${Math.round(top)}px;` +
           `width:${L.w}px;height:${L.hgt}px;font-size:${L.fs.toFixed(1)}px`;
         return `<div class="tag ${cls(c.wr)}${L.two ? ' two' : ''}" style="${style}">` +
-          `<b>${pct}</b>${tier}</div>`;
+          `<b>${pctHtml}</b>${tier}</div>`;
       })
       .join('');
   }

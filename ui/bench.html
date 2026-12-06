@@ -19,9 +19,15 @@
     animation:pop .18s ease-out both;
   }
   @keyframes pop{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
-  .tag b{font-family:"Bahnschrift","DIN Condensed","Microsoft YaHei UI",sans-serif;font-weight:800;letter-spacing:0}
-  .tag i{font-style:normal;font-weight:800;padding:0 3px;border-radius:2px;
-         background:rgba(255,255,255,.10);color:#cfc3a6}
+  .tag b{font-family:"Bahnschrift","DIN Condensed","Microsoft YaHei UI",sans-serif;font-weight:800;letter-spacing:0;line-height:1}
+  /* 百分号小一号、压暗一点：数字是主角，符号不抢位，同一行也更紧凑 */
+  .tag b em{font-style:normal;font-size:.84em;opacity:.82;margin-left:.02em}
+  /* T 级胶囊：line-height 压到 1 + 自身 flex 居中，否则「盒子居中」会把字顶偏 ——
+     9.5px 的胜率旁边，T3 会明显比数字低 1~2px（用户一眼就看出来没对齐） */
+  .tag i{font-style:normal;font-weight:800;line-height:1;
+         display:inline-flex;align-items:center;justify-content:center;
+         padding:1px 3px;border-radius:2px;
+         background:rgba(255,255,255,.10);color:#d8caa8}
   /* 两行档：卡片太窄时胜率在上、T 级在下，横向绝不撑出卡片 */
   .tag.two{flex-direction:column;gap:0;line-height:1.06;padding:1px 0}
   .tag.two i{padding:0 2px;font-size:inherit;background:transparent;color:#cfc3a6}
