@@ -91,12 +91,41 @@ fn acquire_single_instance() -> bool {
     }
 }
 
+/// 已有实例在跑时，把它收进托盘的主窗叫出来。
+/// 原来这里直接 return Err 退出了 —— 用户双击图标毫无反应，只能去任务管理器杀进程。
+/// 主窗只是 hide 了，HWND 还在，所以按标题找窗再 ShowWindow 就够，不需要 IPC。
+fn reveal_existing_window() -> bool {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+    };
+    unsafe {
+        let title: Vec<u16> = "HexLite 控制台\0".encode_utf16().collect();
+        let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(title.as_ptr())) else {
+            return false;
+        };
+        if hwnd.is_invalid() {
+            return false;
+        }
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+        true
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() -> Result<()> {
     capture::ensure_dpi_aware();
-    // 单实例：避免两个进程抢同一组全局热键
+    // 单实例：避免两个进程抢同一组全局热键。
+    // 已经在跑就把它的窗口叫出来再退出 —— 不能静默退出，否则「双击没反应」。
     if !acquire_single_instance() {
-        return Err(anyhow::anyhow!("HexLite 已在运行（请检查托盘或任务管理器）"));
+        if !reveal_existing_window() {
+            return Err(anyhow::anyhow!("HexLite 已在运行（托盘里找一下，或从任务管理器结束进程）"));
+        }
+        return Ok(());
     }
     // rustls 加密提供者（ring，纯 Rust + 少量 C，无需 CMake/NASM）
     let _ = rustls::crypto::ring::default_provider().install_default();
@@ -333,6 +362,7 @@ pub fn run() -> Result<()> {
             ui_debug,
             gear_fit,
             picker_fit,
+            picker::bench_ready,
             get_picker_state,
             picker_preview,
             relaunch_as_admin,

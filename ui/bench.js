@@ -94,5 +94,10 @@
       render(p);
     });
   }
+  // 告诉 Rust「页面已就绪」：WebView2 初始化晚于第一次 emit 时，事件会丢，
+  // 拿不到 payload 就是一片透明（用户看到的就是「没标注」）
+  if (T && T.core) {
+    try { Promise.resolve(T.core.invoke('bench_ready')).catch(() => {}); } catch (e) {}
+  }
   document.addEventListener('contextmenu', (e) => e.preventDefault());
 })();

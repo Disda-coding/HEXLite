@@ -452,6 +452,29 @@ fn hide_picker(app: &tauri::AppHandle) {
     }
 }
 
+/// 标注窗页面是否已经跑起来（CSS/JS 就绪）。WebView2 在窗口没显示过时可能还没初始化，
+/// 这时 emit 出去的事件没人接，窗口就算 show 出来也是空的。
+pub static BENCH_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 前端 bench.js 载入完成后回调，标记「可以收事件了」。
+/// 顺手把最后一次算好的标注再推一遍：页面初始化晚于第一次 emit 时，那一帧是丢的。
+#[tauri::command]
+pub fn bench_ready(app: tauri::AppHandle) {
+    BENCH_READY.store(true, std::sync::atomic::Ordering::SeqCst);
+    log::info!("[ui] bench 标注窗就绪");
+    let last = LAST_BENCH
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|g| g.clone());
+    if let Some(p) = last {
+        let _ = app.emit_to("bench", "bench-labels", p);
+    }
+}
+
+/// 最后一次推给标注窗的 payload（页面就绪后补推一次用）
+static LAST_BENCH: OnceLock<Mutex<Option<serde_json::Value>>> = OnceLock::new();
+
 /// 替补席标注窗：默认所有模式都显示，只在识别失败 / 离开选人阶段时收起
 fn hide_bench(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("bench") {
@@ -511,14 +534,34 @@ fn show_bench(
     let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
     let _ = win.set_always_on_top(true);
     let _ = win.set_ignore_cursor_events(true);
-    let _ = app.emit_to(
-        "bench",
-        "bench-labels",
-        serde_json::json!({ "cards": items, "below": extra_css, "bandH": (bh as f64 / dpr).round() }),
-    );
-    if !win.is_visible().unwrap_or(false) {
-        let _ = win.show();
+    let payload = serde_json::json!({ "cards": items, "below": extra_css, "bandH": (bh as f64 / dpr).round() });
+    if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(payload.clone());
     }
+    let _ = app.emit_to("bench", "bench-labels", payload);
+    let was_visible = win.is_visible().unwrap_or(false);
+    if !was_visible {
+        let r = win.show();
+        if let Err(e) = r {
+            log::warn!("bench 显示失败: {e}");
+        }
+    }
+    // 标注窗是压在客户端**画面上**的，z 序错了就完全看不见（侧边浮窗在客户端外面，
+    // 所以没这个问题）。客户端自己有时也置顶，先关再开一次，让它落到置顶层最上面。
+    let _ = win.set_always_on_top(false);
+    let _ = win.set_always_on_top(true);
+    // 诊断：窗口在不在、多大、页面就绪没 —— 用户报「没标注」时看这条就知道卡在哪一步
+    log::info!(
+        "bench show pos=({bx},{by}) size={}x{} below={} cards={} dpr={} ready={} vis={}->{}",
+        bw,
+        bh + below_px,
+        below_px,
+        items.len(),
+        dpr,
+        BENCH_READY.load(std::sync::atomic::Ordering::SeqCst),
+        was_visible,
+        win.is_visible().unwrap_or(false)
+    );
 }
 
 /// 替补席标注窗：透明、置顶、不拦鼠标（和其它浮窗一致）
@@ -537,6 +580,11 @@ pub fn create_bench(app: &tauri::AppHandle) -> tauri::Result<()> {
         .shadow(false)
         .build()?;
     win.set_ignore_cursor_events(true)?;
+    // WebView2 有时要等窗口「显示过一次」才真正加载页面：先挪到屏幕外闪一下再藏起来，
+    // 保证选人阶段第一次 emit 就有人接（否则标注窗 show 出来是全空的）。
+    let _ = win.set_position(tauri::PhysicalPosition::new(-32000, -32000));
+    let _ = win.show();
+    let _ = win.hide();
     Ok(())
 }
 
