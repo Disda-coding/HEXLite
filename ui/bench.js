@@ -36,12 +36,12 @@
     const pad = w >= 40 ? 6 : 3;
 
     // ---- 一行 ----
-    const fsMax1 = Math.min(15, maxH * 0.66);
+    const fsMax1 = Math.min(20, maxH * 0.62);
     for (let fs = fsMax1; fs >= 8.5; fs -= 0.5) {
       const need = tier
-        ? textW(pct, fs) + textW(tier, fs * 0.8) + pad + 3
+        ? textW(pct, fs) + textW(tier, fs * 0.8) + 6 + pad + 5
         : textW(pct, fs) + pad;
-      if (need <= w) {
+      if (need <= w - 1) {
         return { w, hgt: Math.min(Math.round(maxH), Math.round(fs * 1.45) + 5), fs, tierFs: fs * 0.8, two: false };
       }
     }

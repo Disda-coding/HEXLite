@@ -410,8 +410,11 @@ fn show_bench(
     let Some(win) = app.get_webview_window("bench") else { return };
     let dpr = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
     let (bx, by, bw, bh) = band;
-    // 卡下方还有空位就把标注放到卡下面（不挡头像）；下面贴到屏幕边才压在卡片下沿
-    let below_px = if space_below >= 14 { (space_below - 1).min(26) } else { 0 };
+    // 卡下方还有空位就把标注放到卡下面（不挡头像）；下面贴到屏幕边才压在卡片下沿。
+    // 标注高度跟着卡片走（卡大的屏字号也能大），但有下限 20px、上限 40px：
+    // 1024 的 33px 卡至少留 20px 放两行，2560 的 84px 卡不至于只给 26px 显得太小。
+    let label_h = ((bh as f64 * 0.62) as i32).clamp(22, 40);
+    let below_px = if space_below >= 14 { (space_below - 1).min(label_h) } else { 0 };
     let extra_css = (below_px as f64 / dpr).round();
     let items: Vec<serde_json::Value> = cards
         .iter()
