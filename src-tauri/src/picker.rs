@@ -386,16 +386,15 @@ pub fn fit_height(
     let y = w.outer_position().map(|p| p.y as f64).unwrap_or(0.0);
     // outer_position / screen_size 都是物理像素，换回 CSS px，底部留 12px 余量
     let max_h = ((sh as f64 - y) / dpr - 12.0).max(200.0);
-    let need_compact = need > max_h && !compact;
-    // 切迷你档的两种情形（紧凑排版已经试过之后才判断）：
-    //  1) 压到紧凑档仍装不下（留 2px 容差）；
-    //  2) 屏太矮（可用高度 < 520 CSS px）：1024×576@100% 的可用高度只有 500，
-    //     整表压到 494 只剩 6px 余量，任何一行多出来就被裁 —— 不如直接上迷你档，
-    //     同时把 320 的宽度让回给画面。错误提示只有两行文字，不参与这条。
+    // 切迷你档的两种情形：
+    //  1) 屏太矮（可用高度 < 520 CSS px）：1024×576@100% 只有 500，整表压到紧凑档
+    //     剩 6px 余量、任何一行多出来就被裁 —— 直接上迷你档，别先闪一帧被裁的紧凑排版；
+    //  2) 紧凑排版试过仍装不下（留 2px 容差）。
+    // 1366×768@125%（可用 532）装得下紧凑档 494，就不降级，名字照样显示。
     const MINI_MAX_H: f64 = 520.0;
-    let need_mini = compact
-        && !mini
-        && (need > max_h - 2.0 || (max_h < MINI_MAX_H && need > 300.0));
+    let small_screen = max_h < MINI_MAX_H && need > 300.0;
+    let need_mini = !mini && (small_screen || (compact && need > max_h - 2.0));
+    let need_compact = !need_mini && need > max_h && !compact;
     // 首次切迷你档时页面还没收到新宽度（它上报的是当前宽度），所以这一轮直接给
     // PICKER_W_MINI；之后用页面传上来的宽度做钳制，别把宽度越改越乱
     let want_w = if need_mini {
