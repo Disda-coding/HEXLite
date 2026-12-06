@@ -546,13 +546,38 @@ fn show_bench(
             log::warn!("bench 显示失败: {e}");
         }
     }
+    // Tauri 的 show() 在「创建时 visible(false) + WebView2」这种组合下偶尔不落地
+    // （实测外部 ShowWindow 也改不动它的 WS_VISIBLE）。直接用 Win32 兜底，
+    // 顺带把 z 序钉到 TOPMOST 最上层 —— 标注窗压在客户端画面里，被盖住就等于没显示。
+    let mut win32_vis = None;
+    if let Ok(h) = win.hwnd() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        };
+        // tauri 用的是另一个 windows crate 版本，HWND 类型不通用，拿裸指针重新包一层
+        let h = windows::Win32::Foundation::HWND(h.0 as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            let _ = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+        }
+        win32_vis = Some(win.is_visible().unwrap_or(false));
+    }
     // 标注窗是压在客户端**画面上**的，z 序错了就完全看不见（侧边浮窗在客户端外面，
     // 所以没这个问题）。客户端自己有时也置顶，先关再开一次，让它落到置顶层最上面。
     let _ = win.set_always_on_top(false);
     let _ = win.set_always_on_top(true);
     // 诊断：窗口在不在、多大、页面就绪没 —— 用户报「没标注」时看这条就知道卡在哪一步
     log::info!(
-        "bench show pos=({bx},{by}) size={}x{} below={} cards={} dpr={} ready={} vis={}->{}",
+        "bench show pos=({bx},{by}) size={}x{} below={} cards={} dpr={} ready={} vis={}->{} win32={:?}",
         bw,
         bh + below_px,
         below_px,
@@ -560,7 +585,8 @@ fn show_bench(
         dpr,
         BENCH_READY.load(std::sync::atomic::Ordering::SeqCst),
         was_visible,
-        win.is_visible().unwrap_or(false)
+        win.is_visible().unwrap_or(false),
+        win32_vis
     );
 }
 

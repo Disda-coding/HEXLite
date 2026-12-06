@@ -62,6 +62,11 @@
 
   function render(p) {
     const cards = (p && p.cards) || [];
+    if (T && T.core) {
+      try {
+        Promise.resolve(T.core.invoke('ui_debug', { msg: `bench render n=${cards.length} below=${(p && p.below) || 0}` })).catch(() => {});
+      } catch (e) {}
+    }
     if (!cards.length) { root.innerHTML = ''; lastSig = ''; return; }
     const below = Number(p.below || 0);       // > 0：标注放在卡片下方（不压头像）
     const bandH = Number(p.bandH || 0);
