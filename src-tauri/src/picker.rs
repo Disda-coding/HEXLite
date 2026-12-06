@@ -510,9 +510,13 @@ fn show_bench(
                     (ch.wr, ch.tier.clone().unwrap_or_default())
                 })
                 .unwrap_or((0.0, String::new()));
+            // 关键：cards 里是**客户区绝对坐标**（x=402 这种），而窗口左上角已经
+            // 摆到整排的起点 (bx,by) 上了。传给页面必须换成「相对窗口」的坐标，
+            // 否则标签会被画到窗口外 x=403 处，被 overflow:hidden 整块裁掉 ——
+            // 表现就是「窗口 visible、DOM 有标签、屏幕上什么都没有」。
             serde_json::json!({
-                "x": (c.x as f64 / dpr).round(),
-                "y": (c.y as f64 / dpr).round(),
+                "x": ((c.x - bx) as f64 / dpr).round(),
+                "y": ((c.y - by) as f64 / dpr).round(),
                 "w": (c.w as f64 / dpr).round(),
                 "h": (c.h as f64 / dpr).round(),
                 "wr": wr,
@@ -526,6 +530,15 @@ fn show_bench(
     // 屏幕上什么都没有」）。多出来的部分全透明，不影响落点（标签按左上角定位）。
     let win_w = bw.max((220.0 * dpr) as i32);
     let win_h = (bh + below_px).max((140.0 * dpr) as i32);
+    // 自检：显示前先抓一帧同一块区域当基线，显示后再抓一帧做逐像素差。
+    // 只比「亮像素多不多」会被游戏画面本身骗过去（亮的地方本来就有亮像素），
+    // 差帧才说明「这块屏幕的内容真的被我们改了」。
+    let selftest = !BENCH_SELFTEST.swap(true, std::sync::atomic::Ordering::SeqCst);
+    let before = if selftest {
+        crate::capture::capture_rect_gdi(bx, by, win_w.min(600), win_h.min(300)).ok()
+    } else {
+        None
+    };
     let _ = win.set_size(tauri::PhysicalSize::new(win_w as u32, win_h as u32));
     let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
     let payload = serde_json::json!({
@@ -585,33 +598,32 @@ fn show_bench(
         win32_ok
     );
 
-    // ---- 自检：第一次显示时抓一次屏幕，看徽章到底有没有落到屏幕上 ----
-    // 只做一次，别每 300ms 截一张。亮像素占比 ≈0 说明窗口没提交合成（或被盖住），
-    // >0 说明画已经上屏、「没看到」另有原因（位置/大小/眼睛）。
-    if !BENCH_SELFTEST.swap(true, std::sync::atomic::Ordering::SeqCst) {
-        std::thread::sleep(std::time::Duration::from_millis(120));
-        // 必须用 GDI 的屏幕 BitBlt：WGC 抓的是单个窗口的合成表面，不含叠加的浮层，
-        // 用它做自检会永远报「屏幕上没有」。
+    // ---- 自检：显示前后差帧，确认这块屏幕的内容真的被我们改过 ----
+    if let Some(b0) = before {
+        std::thread::sleep(std::time::Duration::from_millis(150));
         match crate::capture::capture_rect_gdi(bx, by, win_w.min(600), win_h.min(300)) {
-            Ok(img) => {
-                let mut bright = 0u32;
-                let mut total = 0u32;
-                for px in img.data.chunks_exact(3) {
-                    let l = (px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000;
-                    if l > 110 {
-                        bright += 1;
+            Ok(a) => {
+                let n = (b0.data.len() / 3).min(a.data.len() / 3);
+                let mut diff = 0u32;
+                for i in 0..n {
+                    let d = (b0.data[i * 3] as i32 - a.data[i * 3] as i32).abs()
+                        + (b0.data[i * 3 + 1] as i32 - a.data[i * 3 + 1] as i32).abs()
+                        + (b0.data[i * 3 + 2] as i32 - a.data[i * 3 + 2] as i32).abs();
+                    if d > 24 {
+                        diff += 1;
                     }
-                    total += 1;
                 }
-                let pctv = if total > 0 { bright as f64 / total as f64 * 100.0 } else { 0.0 };
+                let pctv = if n > 0 { diff as f64 / n as f64 * 100.0 } else { 0.0 };
                 log::info!(
-                    "bench 自检 抓屏 {}x{} 亮像素 {}/{} ({:.2}%) {}",
-                    img.width,
-                    img.height,
-                    bright,
-                    total,
+                    "bench 自检 显示前后差异像素 {}/{} ({:.2}%) {}",
+                    diff,
+                    n,
                     pctv,
-                    if bright > 20 { "→ 已上屏" } else { "→ 屏幕上没有（窗口未合成或被盖住）" }
+                    if diff > 300 {
+                        "→ 画面上屏了"
+                    } else {
+                        "→ 画面没变（窗口没上屏 / 标签不在窗口内）"
+                    }
                 );
             }
             Err(e) => log::warn!("bench 自检 抓屏失败: {:#}", e),
