@@ -2388,7 +2388,10 @@ fn try_hero_list(app: &tauri::AppHandle, state: &Shared, s: &Settings, ox: i32, 
         let eng = guard.as_mut().unwrap();
         crate::hero_pick::detect_at(eng, &cat, ox, oy, scale)
     };
-    if heroes.len() < 3 {
+    // 门槛从 3 降到 1：海克斯大乱斗这种模式经常只露出自己/一个队友，
+    // 认到 3 个才推等于永远不显示。宁可按 1 行显示也别整块不给 —— 行位置
+    // 由 idx 决定（第 idx 行），只有 1 行也不会错位。
+    if heroes.is_empty() {
         return false;
     }
 

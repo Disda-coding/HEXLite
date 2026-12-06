@@ -455,6 +455,10 @@ fn hide_picker(app: &tauri::AppHandle) {
 /// 最后一次推给 overlay 的标注 payload（窗口重建后可以补推一次）
 static LAST_BENCH: OnceLock<Mutex<Option<serde_json::Value>>> = OnceLock::new();
 
+/// 屏幕自检只做一次（每轮抓屏代价太大）
+static BENCH_SELFTEST: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 替补席标注：收起时只清内容，**不动窗口本身** —— overlay 是战斗浮层共用的，
 /// 贸然 hide 会把刚上屏的推荐浮层关掉。
 fn hide_bench(app: &tauri::AppHandle) {
@@ -516,11 +520,13 @@ fn show_bench(
             })
         })
         .collect();
-    // 窗口尺寸用物理像素；页面里是 CSS px，二者差一个 dpr（上面已经换算过）
-    let _ = win.set_size(tauri::PhysicalSize::new(
-        bw.max(1) as u32,
-        (bh + below_px).max(1) as u32,
-    ));
+    // 窗口尺寸用物理像素；页面里是 CSS px，二者差一个 dpr（上面已经换算过）。
+    // 保底 220x140：窗口只有 53x93 这种极小尺寸时，透明分层的提交在部分
+    // 显卡驱动/DWM 路径下不稳定（实测出现过「窗口 visible、DOM 有内容、
+    // 屏幕上什么都没有」）。多出来的部分全透明，不影响落点（标签按左上角定位）。
+    let win_w = bw.max((220.0 * dpr) as i32);
+    let win_h = (bh + below_px).max((140.0 * dpr) as i32);
+    let _ = win.set_size(tauri::PhysicalSize::new(win_w as u32, win_h as u32));
     let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
     let payload = serde_json::json!({
         "cards": items,
@@ -538,17 +544,79 @@ fn show_bench(
             log::warn!("bench 显示失败: {e}");
         }
     }
+    // Win32 硬兜底：Tauri 的 show() 只改窗口样式，如果这一帧被系统的透明分层
+    // 路径吃掉（实测出现过 visible=true 但屏幕上没有），再走一遍
+    // ShowWindow + SetWindowPos(HWND_TOPMOST, SWP_SHOWWINDOW)：前者保证 WS_VISIBLE
+    // 真的置位，后者把它重排到置顶层最上面，压过客户端画面。
+    let mut win32_ok = false;
+    if let Ok(h) = win.hwnd() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+            SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
+        };
+        // tauri 与项目用的是不同版本的 windows crate，HWND 类型不通用，拿裸指针包一层
+        let h = windows::Win32::Foundation::HWND(h.0 as *mut core::ffi::c_void);
+        unsafe {
+            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
+            win32_ok = SetWindowPos(
+                h,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            )
+            .is_ok();
+        }
+    }
     let _ = app.emit_to("overlay", "bench-labels", payload);
     log::info!(
-        "bench show pos=({bx},{by}) size={}x{} below={} cards={} dpr={} vis={}->{}",
+        "bench show pos=({bx},{by}) band={}x{} win={}x{} below={} cards={} dpr={} vis={}->{} win32={}",
         bw,
-        bh + below_px,
+        bh,
+        win_w,
+        win_h,
         below_px,
         items.len(),
         dpr,
         was_visible,
-        win.is_visible().unwrap_or(false)
+        win.is_visible().unwrap_or(false),
+        win32_ok
     );
+
+    // ---- 自检：第一次显示时抓一次屏幕，看徽章到底有没有落到屏幕上 ----
+    // 只做一次，别每 300ms 截一张。亮像素占比 ≈0 说明窗口没提交合成（或被盖住），
+    // >0 说明画已经上屏、「没看到」另有原因（位置/大小/眼睛）。
+    if !BENCH_SELFTEST.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        std::thread::sleep(std::time::Duration::from_millis(120));
+        // 必须用 GDI 的屏幕 BitBlt：WGC 抓的是单个窗口的合成表面，不含叠加的浮层，
+        // 用它做自检会永远报「屏幕上没有」。
+        match crate::capture::capture_rect_gdi(bx, by, win_w.min(600), win_h.min(300)) {
+            Ok(img) => {
+                let mut bright = 0u32;
+                let mut total = 0u32;
+                for px in img.data.chunks_exact(3) {
+                    let l = (px[0] as u32 * 299 + px[1] as u32 * 587 + px[2] as u32 * 114) / 1000;
+                    if l > 110 {
+                        bright += 1;
+                    }
+                    total += 1;
+                }
+                let pctv = if total > 0 { bright as f64 / total as f64 * 100.0 } else { 0.0 };
+                log::info!(
+                    "bench 自检 抓屏 {}x{} 亮像素 {}/{} ({:.2}%) {}",
+                    img.width,
+                    img.height,
+                    bright,
+                    total,
+                    pctv,
+                    if bright > 20 { "→ 已上屏" } else { "→ 屏幕上没有（窗口未合成或被盖住）" }
+                );
+            }
+            Err(e) => log::warn!("bench 自检 抓屏失败: {:#}", e),
+        }
+    }
 }
 
 /// 贴客户端窗口右侧（右边放不下就退回左侧），竖直居上。

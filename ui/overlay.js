@@ -362,7 +362,15 @@
       })
       .join('');
     benchBox.style.display = 'block';
-    dbg(`bench render n=${cards.length} below=${below}`);
+    // 诊断：把视口、层、首个标签的实际落点都打出来。用户报「没标注」时，
+    // 这行能区分「页面视口没跟着窗口变」和「标签位置算错」。
+    const t0 = benchBox.querySelector('.tag');
+    const r0 = t0 ? t0.getBoundingClientRect() : null;
+    dbg(
+      `bench render n=${cards.length} below=${below} vp=${innerWidth}x${innerHeight}` +
+      ` box=${Math.round(benchBox.getBoundingClientRect().width)}x${Math.round(benchBox.getBoundingClientRect().height)}` +
+      (r0 ? ` tag0=${Math.round(r0.x)},${Math.round(r0.y)} ${Math.round(r0.width)}x${Math.round(r0.height)} op=${getComputedStyle(t0).opacity}` : '')
+    );
   }
 
   function clearBench() {
