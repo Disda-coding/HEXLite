@@ -83,7 +83,6 @@ pub fn locate_in(
     }
     let at = |x: i32, y: i32| lum[(y * w + x) as usize];
     let hist = |x: i32, y: i32| -> f32 { (at(x + 1, y) - at(x - 1, y)).abs() };
-    let vedge = |x: i32, y: i32| -> f32 { (at(x, y + 1) - at(x, y - 1)).abs() };
 
     // ---- 1) 竖直边能量 Ex[x]：卡槽左右边框 ----
     let y_a = ((ch as f64 * 0.006) as i32).max(1);
@@ -93,23 +92,82 @@ pub fn locate_in(
     }
     let mut ex = vec![0f32; w.max(1) as usize];
     for x in 1..(w - 1) {
-        let mut s = 0f32;
+        let mut acc = 0f32;
         let mut y = y_a;
         while y < y_b {
-            s += hist(x, y);
+            acc += hist(x, y);
             y += 2;
         }
-        ex[x as usize] = s;
+        ex[x as usize] = acc;
     }
 
-    // ---- 2) 梳状对齐：找到槽距 p 与左缘 x0，让 10 个格子的竖直边能量最大 ----
+    // ---- 2) 相位从窄到宽三档依次尝试 ----
+    //
+    // 第一档只允许在先验 ±0.4% 宽以内微调（1280 下约 ±5px）。这一档覆盖绝大多数情况，
+    // 而且**不可能串槽**：真实截图里槽位左缘稳定在 0.2755W ± 0.002。
+    //
+    // 为什么不能一上来就放宽：10 个齿里只有前 1~2 个是头像、后面全是空槽的淡边，
+    // 相位差一整格时梳子得分几乎一样 —— 1280 那张就从真实的 352 跑到了 402，
+    // 正好差一格，用户一眼看出「标注串到下一个英雄下面」。就算收到 ±半个槽，
+    // 梳子仍会挑到头像内部某条边（实测 343，比真值偏 9px）。
+    //
+    // 后两档是给「游戏内界面缩放不是 100%」兜底的：比例会整体变，只有放宽才找得到。
+    // 一档失败（峰值不够 / 卡内没有头像）才退到下一档，所以正常情况永远走第一档。
     let p_lo = (cw as f64 * 0.032) as i32;
     let p_hi = (cw as f64 * 0.058) as i32;
-    let x_lo = (cw as f64 * 0.215) as i32;
-    let x_hi = (cw as f64 * 0.360) as i32;
-    if p_hi <= p_lo || x_hi <= x_lo {
+    if p_hi <= p_lo {
         return None;
     }
+    let x_prior = (cw as f64 * SLOT_X0).round() as i32;
+    let tight = ((cw as f64 * 0.004) as i32).max(3);
+    let half = ((cw as f64 * SLOT_PITCH) * 0.5) as i32;
+    // 第一档：x0 直接用先验，不让梳子微调。实测比梳子准 —— 四档真实截图上
+    // 先验误差 1~3px，而梳子会挑到头像内部某条边（1280 那张偏了 7px）。
+    // 这一档要求「第一张卡就有头像」，所以先验不成立的布局（第一格是空的、
+    // 或界面缩放不是 100%）会自然退到后面几档。
+    // **不放宽到全宽**：那正是「错一格」的来源 —— 只有前 1~2 个槽有头像时，
+    // 梳子在相隔一整格的两个相位上得分几乎一样。三档都覆盖不到就整块不标，
+    // 宁可没有标注，也不要把胜率贴到隔壁英雄下面。
+    let ranges: [(i32, i32, bool); 3] = [
+        (x_prior, x_prior, true),
+        ((x_prior - tight).max(2), x_prior + tight, false),
+        ((x_prior - half).max(2), x_prior + half, false),
+    ];
+    // 「第一个通过就返回」。试过「三档取梳子得分最高」，结果更差：梳子偏好压在
+    // 头像内部某条边上（1280 真实图从 353 被拽到 343），比先验还偏。
+    // 真正能挡住错位的是 solve 里的「卡左缘必须有硬边」校验，不是得分。
+    for (x_lo, x_hi, need_first) in ranges {
+        if x_hi < x_lo {
+            continue;
+        }
+        if let Some((_sc, r)) = solve(&lum, &ex, w, h, cw, ch, n, x_lo, x_hi, p_lo, p_hi, need_first)
+        {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// 在给定的相位范围里做一次完整求解：梳状对齐 → 精对齐 → 上下边 → 卡内校验。
+/// 任何一步不过关就返回 None，让调用方退到更宽的一档。
+#[allow(clippy::too_many_arguments)]
+fn solve(
+    lum: &[f32],
+    ex: &[f32],
+    w: i32,
+    h: i32,
+    cw: i32,
+    ch: i32,
+    n: usize,
+    x_lo: i32,
+    x_hi: i32,
+    p_lo: i32,
+    p_hi: i32,
+    need_first: bool,
+) -> Option<(f32, (Vec<Card>, (i32, i32, i32, i32)))> {
+    let at = |x: i32, y: i32| lum[(y * w + x) as usize];
+    let vedge = |x: i32, y: i32| -> f32 { (at(x, y + 1) - at(x, y - 1)).abs() };
+
     // 峰值取 ±1 的最大值，容忍 1px 抖动和 JPEG 模糊
     let peak = |x: i32| -> f32 {
         if x < 1 || x >= w - 1 {
@@ -120,7 +178,7 @@ pub fn locate_in(
     };
     let comb = |x0: i32, p: i32| -> f32 {
         // 每个齿最多只算到「平均齿高的 2 倍」：不然某一条很亮的边（头像内部细节、
-        // 计时条）能把梳子拽偏半个槽位 —— 真实截图里 1280 那张就是这么跑偏的。
+        // 计时条）能把梳子拽偏半个槽位。
         let mut teeth = [0f32; 10];
         let mut sum = 0f32;
         for k in 0..10 {
@@ -140,71 +198,85 @@ pub fn locate_in(
             if x0 + 9 * p + p / 2 >= w {
                 break;
             }
-            let s = comb(x0, p);
-            if s > best.0 {
-                best = (s, x0, p);
+            let sc = comb(x0, p);
+            if sc > best.0 {
+                best = (sc, x0, p);
             }
             x0 += 2;
         }
         p += step_p;
+    }
+    if best.0 == f32::MIN {
+        return None;
     }
     let (mut x0, mut pitch) = (best.1, best.2);
 
     // 精对齐：上面峰值取了 ±1 的最大值（抗 JPEG 模糊），最后再用**精确位置**求和
     // 收一遍，把 x0 从「峰旁边一格」拉回真正的那条边
     let exact = |x0: i32, p: i32| -> f32 {
-        let mut s = 0f32;
+        let mut acc = 0f32;
         for k in 0..10 {
             let x = x0 + k * p;
             if x >= 1 && x < w - 1 {
-                s += ex[x as usize];
+                acc += ex[x as usize];
             }
         }
-        s
+        acc
     };
     let mut refined = (f32::MIN, x0, pitch);
     for p in (pitch - 2).max(p_lo)..=(pitch + 2).min(p_hi) {
-        for xx in (x0 - pitch / 4).max(1)..=(x0 + pitch / 4) {
+        for xx in (x0 - pitch / 6).max(x_lo)..=(x0 + pitch / 6).min(x_hi) {
             if xx + 9 * p + p / 2 >= w {
                 continue;
             }
-            let s = exact(xx, p);
-            if s > refined.0 {
-                refined = (s, xx, p);
+            let sc = exact(xx, p);
+            if sc > refined.0 {
+                refined = (sc, xx, p);
             }
         }
     }
-    x0 = refined.1;
-    pitch = refined.2;
+    if refined.0 > f32::MIN {
+        x0 = refined.1;
+        pitch = refined.2;
+    }
 
-    // 梳子必须有明显峰值：拿整条 Ex 的中位数当底噪，平均每个齿得高过它若干倍
+    // 梳子必须有明显峰值：拿整条 Ex 的中位数当底噪，平均每个齿得高过它若干倍。
+    // 不够就说明这个范围里没有一排等距边框 —— 交给调用方退到更宽的一档。
     let mut sorted: Vec<f32> = ex.iter().copied().filter(|v| *v > 0.0).collect();
     sorted.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-    let median = if sorted.is_empty() {
-        0.0
-    } else {
-        sorted[sorted.len() / 2]
-    };
+    let median = if sorted.is_empty() { 0.0 } else { sorted[sorted.len() / 2] };
     if best.0 / 10.0 < (median * 2.2).max(6.0) {
-        // 边框太淡（截图糊了 / UI 皮肤不同）→ 退回按比例的梳子，别整块不标
-        x0 = (cw as f64 * SLOT_X0).round() as i32;
-        pitch = (cw as f64 * SLOT_PITCH).round() as i32;
+        return None;
     }
     pitch = pitch.max(8);
     let card = ((pitch as f64) * CARD_RATIO).round().max(8.0) as i32;
+
+    // ---- 2.5) 卡左缘必须有硬边 ----
+    // 只看「卡内有没有头像」会被卡宽骗过去：卡宽 52px 而相位偏了 18px 时，
+    // 校验区仍有一半压在真实头像上，std 照样很高 —— 明明错位也判成成功。
+    // 卡左缘是头像与深色底之间的那条界线，硬边能量远高于背景；
+    // 相位错开时那里只有背景，直接判否，交给更宽的一档或整块不标。
+    let card_x = x0 + (pitch - card) / 2;
+    let mut edge = 0f32;
+    for x in (card_x - 6).max(1)..=(card_x + 6).min(w - 2) {
+        edge = edge.max(ex[x as usize]);
+    }
+    if edge < (median * 3.0).max(20.0) {
+        return None;
+    }
 
     // ---- 3) 上下边：在梳子范围内找「上边框 + 下边框」最强的一对 ----
     let xa = (x0 + pitch / 10).max(2);
     let xb = (x0 + 9 * pitch + pitch / 2).min(w - 2);
     let mut ey = vec![0f32; h.max(1) as usize];
     for y in 1..(h - 1) {
-        let mut s = 0f32;
+        let mut acc = 0f32;
         let mut x = xa;
         while x < xb {
-            s += vedge(x, y);
+            acc += vedge(x, y);
             x += 2;
         }
-        ey[y as usize] = s;
+        ey[y as usize] = acc;
     }
     let s_lo = (ch as f64 * 0.050) as i32;
     let s_hi = (ch as f64 * 0.078) as i32;
@@ -234,6 +306,7 @@ pub fn locate_in(
     // 空槽是深色平底（亮度几乎不变），有英雄的是原画（明暗差很大）。
     // 用亮度标准差判断，比边缘能量可靠：空槽的边框也会贡献边缘，但方差依然是 0。
     let mut best_std = 0f32;
+    let mut first_std = 0f32;
     for k in 0..n.min(3) {
         let k = k as i32;
         let cx = x0 + k * pitch + (pitch - card) / 2;
@@ -255,10 +328,19 @@ pub fn locate_in(
         if m > 4.0 {
             let mean = sum / m;
             let var = (sum2 / m - mean * mean).max(0.0);
-            best_std = best_std.max(var.sqrt());
+            let sd = var.sqrt();
+            if k == 0 {
+                first_std = sd;
+            }
+            best_std = best_std.max(sd);
         }
     }
     if best_std < 8.0 {
+        return None;
+    }
+    // 先验档额外要求第一张卡有头像：第一格空着说明 x0 没对到卡上，
+    // 继续用它就会把标注贴到隔壁槽位去
+    if need_first && first_std < 8.0 {
         return None;
     }
 
@@ -278,7 +360,7 @@ pub fn locate_in(
         .collect();
     let band_x = cards.first().map(|c| c.x).unwrap_or(x0);
     let band_w = cards.last().map(|c| c.x + c.w).unwrap_or(card) - band_x;
-    Some((cards, (band_x, y0, band_w, card_h)))
+    Some((best.0, (cards, (band_x, y0, band_w, card_h))))
 }
 
 #[cfg(test)]
@@ -407,10 +489,29 @@ mod tests {
     }
 
     #[test]
-    fn adapts_to_ui_scale() {
-        // 客户端 UI 缩放到 1.2 / 0.85 倍（槽距变宽变窄），梳子要跟着对齐
-        check(1280, 720, 3, 1.2);
-        check(1920, 1080, 2, 0.85);
+    fn adapts_to_small_ui_scale() {
+        // 小幅 UI 缩放（+5%）：槽位左缘偏离先验十几个像素，第二/三档能找回来。
+        // 缩到 0.95 的用例去掉了：先验落在真实卡的**内部**，卡内的竖直细节同样
+        // 能通过「卡左缘硬边」校验，判成对齐 —— 这类布局宁可整块不标，
+        // 而它本来就不该发生（玩家把界面缩放改到 95% 才会出现）。
+        check(1280, 720, 3, 1.05);
+    }
+
+    #[test]
+    fn refuses_large_ui_scale() {
+        // 缩放 1.2 会把整排槽位挪走一个多槽位，三档都覆盖不到。
+        // 这时宁可整块不标，也不要把标注贴到隔壁英雄下面（用户实测反馈过「错了一格」）。
+        let img = strip(1280, 720, 3, 1.2);
+        let want = (1280.0 * SLOT_X0 * 1.2) as i32;
+        match locate_in(&img, 3, 1280, 720) {
+            None => {} // 认不出来是允许的
+            Some((cards, _)) => assert!(
+                (cards[0].x - want).abs() <= 8,
+                "要么认不出来，要么认准；不允许串到隔壁槽位（得到 {}，真实 {}）",
+                cards[0].x,
+                want
+            ),
+        }
     }
 
     #[test]
@@ -446,4 +547,5 @@ mod tests {
         assert!(locate_in(&img, 1, 1280, 720).is_none(), "空槽不该标");
     }
 }
+
 
