@@ -68,6 +68,14 @@ pub struct Settings {
     /// 替补席卡下标注：默认开，所有模式都标（侧边放得下也标）。
     /// 关掉就没有选人期标注了，只留 side_panel 控制的浮窗。
     pub bench_badge: bool,
+    /// 独占全屏保护：检测到别的程序独占全屏（DWM 不合成桌面）时收起所有浮层。
+    /// 透明置顶窗口在那种模式下要么看不见、要么整块花屏（未初始化的显存），
+    /// 与其刷噪点不如先收起来，并在控制台提示改用「无边框窗口」。
+    pub fullscreen_guard: bool,
+    /// 兼容渲染：让 WebView2 走软件合成（--disable-gpu）。
+    /// 部分显卡/驱动（尤其核显 + MPO、HDR 开启时）合成透明窗口会花屏，
+    /// 软件渲染能绕开；代价是浮层绘制略慢。**改完要重启程序才生效**。
+    pub render_compat: bool,
     /// 更新清单地址（默认指向 GitHub Release 的 latest.json，留空即用默认）
     pub update_url: String,
     /// 启动时悄悄查一次更新
@@ -110,6 +118,8 @@ impl Default for Settings {
             side_panel: true,
             side_panel_v2: false,
             bench_badge: true,
+            fullscreen_guard: true,
+            render_compat: false,
             use_detector: true,
             capture_backend: "wgc".into(),
             capture_backend_v2: true,

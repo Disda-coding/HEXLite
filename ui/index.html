@@ -1691,6 +1691,22 @@ table.roster td.nm{gap:9px;}
             </label>
           </div>
           <div class="field">
+            <label>独占全屏保护</label>
+            <label class="switch">
+              <input type="checkbox" id="inFsGuard" />
+              <span class="track"><span class="knob"></span></span>
+              <span class="txt">游戏独占全屏时收起浮层（否则会花屏）。建议把游戏设成「无边框窗口」</span>
+            </label>
+          </div>
+          <div class="field">
+            <label>兼容渲染</label>
+            <label class="switch">
+              <input type="checkbox" id="inRenderCompat" />
+              <span class="track"><span class="knob"></span></span>
+              <span class="txt">浮层花屏/错乱时打开（WebView2 改走软件合成），<b>重启后生效</b></span>
+            </label>
+          </div>
+          <div class="field">
             <label>自动认英雄</label>
             <label class="switch">
               <input type="checkbox" id="inLcu" />

@@ -96,6 +96,24 @@ pub fn client_active() -> bool {
     }
 }
 
+/// 是否有程序正以**独占全屏**运行（此时 DWM 不再合成桌面）。
+///
+/// 为什么要查：我们的浮层是「透明 + 置顶 + 鼠标穿透」的 WebView2 窗口，完全依赖
+/// DWM 合成才能正确显示。独占全屏下 DWM 被绕过，这类窗口轻则整块看不见，重则
+/// 把未初始化的显存当内容刷出来 —— 用户在别人电脑上看到的「彩色噪点矩形」就是这个。
+/// 返回 true 时上层应当收起浮层并提示改用「无边框窗口」。
+pub fn fullscreen_exclusive() -> bool {
+    use windows::Win32::UI::Shell::{
+        SHQueryUserNotificationState, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
+    };
+    unsafe {
+        match SHQueryUserNotificationState() {
+            Ok(st) => st == QUNS_BUSY || st == QUNS_RUNNING_D3D_FULL_SCREEN,
+            Err(_) => false,
+        }
+    }
+}
+
 /// 客户端 UI 固定按 1280×720 设计、等比缩放居中显示（窗口非 16:9 时左右或上下留黑）。
 /// 返回 UI 左上角的屏幕坐标与缩放比，选人界面的英雄名坐标都以这个 1280×720 为基准。
 pub fn client_ui_frame() -> Option<(f64, f64, f64)> {

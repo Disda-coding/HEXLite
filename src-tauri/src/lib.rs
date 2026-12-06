@@ -132,6 +132,12 @@ pub fn run() -> Result<()> {
     init_logger();
 
     let settings = Settings::load().unwrap_or_default();
+    // 兼容渲染：必须在**任何窗口创建之前**设好，WebView2 初始化环境时才读得到。
+    // 用户自己设过 WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS 就尊重用户的，不覆盖。
+    if settings.render_compat && std::env::var_os("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS").is_none() {
+        std::env::set_var("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS", "--disable-gpu");
+        log::info!("兼容渲染已开启：WebView2 走软件合成（--disable-gpu）");
+    }
     // 抓屏后端跟着设置走（默认 auto：GDI 为主，纯黑帧转 WGC）
     capture::set_backend(capture::Backend::parse(&settings.capture_backend));
     let state = Arc::new(AppState {
@@ -627,6 +633,12 @@ fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch
         }
         if let Some(v) = patch.get("bench_badge").and_then(|v| v.as_bool()) {
             s.bench_badge = v;
+        }
+        if let Some(v) = patch.get("fullscreen_guard").and_then(|v| v.as_bool()) {
+            s.fullscreen_guard = v;
+        }
+        if let Some(v) = patch.get("render_compat").and_then(|v| v.as_bool()) {
+            s.render_compat = v;
         }
         if let Some(v) = patch.get("dump_offer_crops").and_then(|v| v.as_bool()) {
             s.dump_offer_crops = v;
