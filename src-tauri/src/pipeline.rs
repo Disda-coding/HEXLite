@@ -795,6 +795,7 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
     if capture::game_occluded_stable() {
         let vis = state.engine.lock().map(|e| e.overlay_visible).unwrap_or(false);
         if vis {
+            let _ = app.emit_to("overlay", "overlay-clear", ());
             let _ = hide(app);
         }
         hide_gear(app);
@@ -866,7 +867,10 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
             e.status = "等游戏窗口…".into();
             e.overlay_visible
         };
-        if vis && !crate::picker::bench_visible(app) {
+        if vis {
+            // 游戏不在前台：这里一定是游戏阶段，选人标注的残留不能挡住收窗。
+            crate::picker::clear_stale_bench(app);
+            let _ = app.emit_to("overlay", "overlay-clear", ());
             let _ = hide(app);
         }
         return None;
@@ -1017,15 +1021,24 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     let _ = state.engine.lock().unwrap().miss_count;
     if crops.is_empty() && !detector_ran && !gated_out {
         let rects = s.augment_rects();
+        let mut fixed_centers = Vec::new();
         for r in &rects {
             match capture::capture_rect(ax + r.x, ay + r.y, r.width, r.height) {
-                Ok(img) => crops.push(analyze(img)),
+                Ok(img) => {
+                    crops.push(analyze(img));
+                    fixed_centers.push((ax + r.x + r.width / 2, ay + r.y + r.height / 2));
+                }
                 Err(err) => {
                     let mut e = state.engine.lock().unwrap();
                     e.status = format!("截图失败: {}", err);
                     return None;
                 }
             }
+        }
+        // 固定坐标路径同样要有 layout：前端 flex 排版按 28px 固定 gap，
+        // 和游戏里真实卡间距对不上（用户说的"间距变了"）。
+        if fixed_centers.len() >= 2 {
+            centers = Some(fixed_centers);
         }
     }
     // 检测器漏检兜底：刷新海克斯时的重抽动画常让 ONNX 只吐 0~2 个点。
@@ -1036,6 +1049,9 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     // （日志里成片「条戮时同到了 / 彈球 / 木动如」），面板看着一直在识别，
     // 实际永远 0 确认、浮层永远不弹 —— 正是「面板在动、游戏里没窗口」的来源。
     if crops.is_empty() && !custom && !gated_out && in_aram_game() && offer_hint_gate(state, false) {
+        // 检测器吐 0 卡位时，这些兜底裁剪用的是算出来的等分中心；把它们同时记进
+        // centers，show_at() 和 rec.layout 才会按真实卡中心摆，而不是退回 flex 排版。
+        // 否则 1440p 下检测器认不出卡位 → "布局 -" → 卡片间距和游戏对不上。
         if let Some((rx, ry, rw, rh)) = capture::game_client_rect() {
             // 1440p 下仍是 260~560 / 52~86；其他分辨率按高度等比缩放，
             // 与检测器路径 (400×88) 保持同一套口径。
@@ -1045,11 +1061,18 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             let fh = ((rh as f32 * 0.062).round()
                 .max(52.0 * fs).min(86.0 * fs) as i32).min(rh);
             let cy = (rh as f32 * 0.425).round() as i32;
+            let mut thirds = Vec::new();
             for i in 0..3 {
                 let cx = ((rw as f32 * (i as f32 + 0.5) / 3.0).round() as i32).min(rw - fw / 2);
                 if let Ok(img) = capture::capture_rect(rx + cx - fw / 2, ry + cy - fh / 2, fw, fh) {
                     crops.push(analyze(img));
+                    thirds.push((rx + cx, ry + cy));
                 }
+            }
+            // 这几块是按等分中心裁的，落点和真实卡中心一致；记下来给它 layout，
+            // 前端就不走 flex（"布局 -"）了 —— 那是间距和游戏错位的最直接原因。
+            if thirds.len() >= 2 {
+                centers = Some(thirds);
             }
             if !crops.is_empty() {
                 diag3(format!("检测器漏检，按三等分兜底裁 {} 块（{}×{}）", crops.len(), rw, rh));
@@ -1157,7 +1180,13 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             if was_hero {
                 let _ = app.emit_to("overlay", "hero-clear", ());
             }
-            if overlay_visible && !crate::picker::bench_visible(app) {
+            if overlay_visible {
+                // 游戏阶段的收窗不能被选人标注的残留状态挡住：LCU 阶段切换有延迟，
+                // LAST_BENCH 没清时 bench_visible 会一直是 true → 卡片留在屏幕上。
+                crate::picker::clear_stale_bench(app);
+                // 只 hide 窗口不够：WebView2 里 DOM 还留着上一轮的卡片，
+                // 下次 show 时 sig 没变就不重绘，看到的就是"选完了还挂着"。
+                let _ = app.emit_to("overlay", "overlay-clear", ());
                 let _ = hide(app);
             }
         }
@@ -2953,6 +2982,30 @@ mod tests {
         let x4 = gate_centers(4);
         assert!((x4[0] * 2560.0 - 540.0).abs() < 20.0);
         assert!((x4[3] * 2560.0 - 2020.0).abs() < 20.0);
+    }
+
+    #[test]
+    fn fixed_rect_centers_produce_layout_at_1440p() {
+        // 检测器吐 0 卡位时，固定坐标兜底也要给出 layout，
+        // 否则前端退回 flex 排版（gap=28px），和游戏里的卡间距对不上。
+        let rects = crate::config::Settings::default().augment_rects();
+        assert_eq!(rects.len(), 3);
+        let s = 1440.0 / 1080.0;
+        let card_w = 360.0 * s;
+        let centers: Vec<(i32, i32)> = rects
+            .iter()
+            .map(|r| (r.x + r.width / 2, r.y + r.height / 2))
+            .collect();
+        let c0 = centers[0].0 as f64;
+        let cn = centers[centers.len() - 1].0 as f64;
+        let w = cn - c0 + card_w;
+        let layout: Vec<f64> = centers
+            .iter()
+            .map(|c| (card_w / 2.0 + (c.0 as f64 - c0)) / w)
+            .collect();
+        assert!(layout[0] > 0.0 && layout[0] < 0.2, "首卡 {:.3}", layout[0]);
+        assert!((layout[1] - 0.5).abs() < 0.02, "中卡 {:.3}", layout[1]);
+        assert!(layout[2] > 0.8 && layout[2] < 1.0, "末卡 {:.3}", layout[2]);
     }
 
     #[test]

@@ -683,6 +683,29 @@ pub fn bench_visible(app: &tauri::AppHandle) -> bool {
         .unwrap_or(false)
 }
 
+/// 游戏阶段强清选人标注的残留状态。
+/// 进游戏后 picker 若还在 ChampSelect 的最后一轮（LCU 阶段切换有延迟），LAST_BENCH
+/// 会留着 → `bench_visible()` 为真 → pipeline 收窗那句 `!bench_visible` 被挡住，
+/// 选完海克斯的推荐卡就一直挂在屏幕上。这里只清缓存状态、不动窗口（hide 由调用方做）。
+pub fn clear_stale_bench(app: &tauri::AppHandle) {
+    if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = bench_geom().lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = LAST_HERO.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = hero_hold().lock() {
+        *g = None;
+    }
+    let _ = app.emit_to("overlay", "bench-clear", ());
+    let _ = app.emit_to("overlay", "hero-picks", serde_json::json!({
+        "scale": 1.0, "rows": [], "ox": 0, "oy": 0,
+    }));
+}
+
 /// 替补席标注：收起时只清内容，**不动窗口本身** —— overlay 是战斗浮层共用的，
 /// 贸然 hide 会把刚上屏的推荐浮层关掉。
 fn hide_bench(app: &tauri::AppHandle) {
