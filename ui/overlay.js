@@ -167,7 +167,18 @@
     heroes.innerHTML = rows
       .map((r) => {
         // ox/oy：标签区在窗口里的原点偏移（并集窗口时非 0；pipeline 老路是 0）
-        const top = oy + (13 + 79 * r.idx) * s + 15 * s;
+        //
+        // 竖直位置：客户端把队伍列表**整体居中**，每行名字线相距 80（720p 基准），
+        // 5 人时正中那一行（序号 2）在 720p 的 y=186。所以第 pos 行（共 n 行）：
+        //   186 + (pos - (n-1)/2) × 80
+        // 实测 5 人：126 / 206 / 286 / 366 / 446；只有 1 人（训练模式）时那一行在
+        // 正中 ≈286 —— 以前写死「第 idx 行从顶部数 28 + 79×idx」，1 人时标签
+        // 跑到第一格（y=128），离那一行 160px，行距还差 1px/行，到第 5 行偏 4px。
+        // 旧 payload（pipeline 的 OCR 路）没有 pos/n：按 5 人、pos=idx 处理，结果不变。
+        const n = Number(r.n) || 5;
+        const pos = Number(r.pos);
+        const row = Number.isFinite(pos) ? pos : Number(r.idx) || 0;
+        const top = oy + (186 + (row - (n - 1) / 2) * 80) * s;
         const low = r.wr < 0.49 ? ' class="low"' : '';
         return `<div class="hz" style="left:${ox}px;top:${top}px;transform:translateY(-50%)">` +
           `${esc(r.name)}<b${low}>${pct(r.wr)}</b>` +

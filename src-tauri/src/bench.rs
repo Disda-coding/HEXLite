@@ -121,6 +121,14 @@ pub fn locate_in(
     let x_prior = (cw as f64 * SLOT_X0).round() as i32;
     let tight = ((cw as f64 * 0.004) as i32).max(3);
     let half = ((cw as f64 * SLOT_PITCH) * 0.5) as i32;
+    // 第一档的槽距也锁在先验上（±0.6% 宽）。23:33 实测（1280×720、替补席 8 人）：
+    // 梳子在 [0.032W, 0.058W] 里自由挑槽距时，挑了 43.5px 而不是真实的 57.5px ——
+    // 那正好让 10 个齿全部落在前 8 张头像里（头像内部的竖直边比空槽边框亮得多），
+    // 每个齿得分都高，总分反而压过「8 齿在卡上 + 2 齿在空槽」的正确解。
+    // 7 人时恰好相反（空槽多、总分被平均齿高封顶），所以 7 张对、8 张就整体压缩错位。
+    // 先验槽距在 1024~1920 四档真实截图上误差 <1%，锁住它串不了槽。
+    let p_prior = (cw as f64 * SLOT_PITCH).round() as i32;
+    let p_lock = ((cw as f64 * 0.006) as i32).max(2);
     // 第一档：x0 直接用先验，不让梳子微调。实测比梳子准 —— 四档真实截图上
     // 先验误差 1~3px，而梳子会挑到头像内部某条边（1280 那张偏了 7px）。
     // 这一档要求「第一张卡就有头像」，所以先验不成立的布局（第一格是空的、
@@ -128,19 +136,25 @@ pub fn locate_in(
     // **不放宽到全宽**：那正是「错一格」的来源 —— 只有前 1~2 个槽有头像时，
     // 梳子在相隔一整格的两个相位上得分几乎一样。三档都覆盖不到就整块不标，
     // 宁可没有标注，也不要把胜率贴到隔壁英雄下面。
-    let ranges: [(i32, i32, bool); 3] = [
-        (x_prior, x_prior, true),
-        ((x_prior - tight).max(2), x_prior + tight, false),
-        ((x_prior - half).max(2), x_prior + half, false),
+    let ranges: [(i32, i32, bool, i32, i32); 3] = [
+        (
+            x_prior,
+            x_prior,
+            true,
+            (p_prior - p_lock).max(p_lo),
+            (p_prior + p_lock).min(p_hi),
+        ),
+        (x_prior - tight, x_prior + tight, false, p_lo, p_hi),
+        (x_prior - half, x_prior + half, false, p_lo, p_hi),
     ];
     // 「第一个通过就返回」。试过「三档取梳子得分最高」，结果更差：梳子偏好压在
     // 头像内部某条边上（1280 真实图从 353 被拽到 343），比先验还偏。
-    // 真正能挡住错位的是 solve 里的「卡左缘必须有硬边」校验，不是得分。
-    for (x_lo, x_hi, need_first) in ranges {
-        if x_hi < x_lo {
+    // 真正能挡住错位的是 solve 里的「卡左缘必须有硬边」+「第 N+1 格必须空」校验，不是得分。
+    for (x_lo, x_hi, need_first, rp_lo, rp_hi) in ranges {
+        if x_hi < x_lo || rp_hi < rp_lo {
             continue;
         }
-        if let Some((_sc, r)) = solve(&lum, &ex, w, h, cw, ch, n, x_lo, x_hi, p_lo, p_hi, need_first)
+        if let Some((_sc, r)) = solve(&lum, &ex, w, h, cw, ch, n, x_lo, x_hi, rp_lo, rp_hi, need_first)
         {
             return Some(r);
         }
@@ -302,12 +316,16 @@ fn solve(
         return None;
     }
 
-    // ---- 4) 校验：前 N 张卡里至少要有「有内容的头像」 ----
+    // ---- 4) 校验：前 N 张卡里必须都有「有内容的头像」，第 N+1 格必须是空槽 ----
     // 空槽是深色平底（亮度几乎不变），有英雄的是原画（明暗差很大）。
     // 用亮度标准差判断，比边缘能量可靠：空槽的边框也会贡献边缘，但方差依然是 0。
-    let mut best_std = 0f32;
-    let mut first_std = 0f32;
-    for k in 0..n.min(3) {
+    // 23:33 实测（8 人）：前 8 格 std 50~76，后两格空槽 std 3~5 —— 余量很大。
+    //
+    // 「第 N+1 格必须空」是相位错的硬保险：梳子整体串了一格时，前 N 格里全是
+    // 第 2~N+1 张的头像，std 校验照样过；但第 N+1 格压在最后一张真头像上，
+    // 空槽校验立刻判否。人数满 10 时没有空槽，这一条自然跳过。
+    let mut stds = [0f32; 11];
+    for k in 0..=n.min(10) {
         let k = k as i32;
         let cx = x0 + k * pitch + (pitch - card) / 2;
         let mut sum = 0f32;
@@ -328,12 +346,15 @@ fn solve(
         if m > 4.0 {
             let mean = sum / m;
             let var = (sum2 / m - mean * mean).max(0.0);
-            let sd = var.sqrt();
-            if k == 0 {
-                first_std = sd;
-            }
-            best_std = best_std.max(sd);
+            stds[k as usize] = var.sqrt();
         }
+    }
+    let first_std = stds[0];
+    let best_std = stds[..n.min(10)].iter().copied().fold(0f32, f32::max);
+    let last_std = stds[(n.max(1) - 1).min(10)];
+    // 最后一格有人、它后面那一格却还有头像 = 相位往左串了（或 N 给少了）
+    if n < 10 && (last_std < 8.0 || stds[n] >= 8.0) {
+        return None;
     }
     if best_std < 8.0 {
         return None;
@@ -517,6 +538,73 @@ mod tests {
     #[test]
     fn finds_when_all_slots_filled() {
         check(1920, 1080, 10, 1.0);
+    }
+
+    /// 真实客户端截图（1280×720），放在 `src-tauri/tests/fixtures/`。
+    fn real(name: &str) -> RgbImage {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures").join(name);
+        let img = image::ImageReader::open(&p)
+            .unwrap_or_else(|e| panic!("读不了 {:?}: {e}", p))
+            .decode()
+            .expect("解码失败")
+            .to_rgb8();
+        let (w, h) = img.dimensions();
+        RgbImage { width: w, height: h, data: img.into_raw() }
+    }
+
+    /// 只保留客户区顶部 14%（locate 截的就是这一条）
+    fn top_strip(img: &RgbImage, ch: u32) -> RgbImage {
+        let sh = ((ch as f64 * 0.14) as u32).max(40).min(img.height);
+        let row = (img.width * 3) as usize;
+        RgbImage { width: img.width, height: sh, data: img.data[..row * sh as usize].to_vec() }
+    }
+
+    fn pitch_of(cards: &[Card]) -> i32 {
+        cards[1].x - cards[0].x
+    }
+
+    /// 23:33 现场：替补席 8 人，标注整体被压到 348px 宽（槽距 43.5 而不是 57.5）。
+    #[test]
+    fn real_eight_of_ten_keeps_prior_pitch() {
+        let img = real("bench_8of10_1280x720.jpg");
+        let strip = top_strip(&img, 720);
+        let (cards, band) = locate_in(&strip, 8, 1280, 720).expect("8 人替补席应能定位");
+        assert_eq!(cards.len(), 8);
+        assert!((57..=58).contains(&pitch_of(&cards)), "槽距必须是先验的 57.5（0.0449W），不能被头像内部的边拽走：{}", pitch_of(&cards));
+        assert!((cards[0].x - 355).abs() <= 4, "第一张卡左缘应在 355 附近，实际 {}", cards[0].x);
+        assert!((band.0 - 355).abs() <= 4 && band.2 > 440, "整排带宽应 ≈8×57.5，实际 {}x{}", band.0, band.2);
+    }
+
+    /// 23:51 现场：替补席 5 人，同样的压缩错位。
+    #[test]
+    fn real_five_of_ten_keeps_prior_pitch() {
+        let img = real("bench_5of10_1280x720.jpg");
+        let strip = top_strip(&img, 720);
+        let (cards, band) = locate_in(&strip, 5, 1280, 720).expect("5 人替补席应能定位");
+        assert_eq!(cards.len(), 5);
+        assert!((57..=58).contains(&pitch_of(&cards)), "槽距 {}", pitch_of(&cards));
+        assert!((cards[0].x - 355).abs() <= 4, "第一张卡左缘应在 355 附近，实际 {}", cards[0].x);
+        assert!(band.2 > 270 && band.2 < 300, "5 人整排带宽应 ≈5×57.5，实际 {}", band.2);
+    }
+
+    /// 23:30 现场：训练模式只有 1 个替补英雄，其余 9 格空着。
+    #[test]
+    fn real_one_of_ten() {
+        let img = real("bench_1of10_1280x720.png");
+        let strip = top_strip(&img, 720);
+        let (cards, band) = locate_in(&strip, 1, 1280, 720).expect("1 人替补席应能定位");
+        assert_eq!(cards.len(), 1);
+        assert!((cards[0].x - 355).abs() <= 5, "卡左缘应在 355 附近，实际 {}", cards[0].x);
+        assert!(band.2 >= 48 && band.2 <= 56, "单卡带宽应 ≈52，实际 {}", band.2);
+    }
+
+    /// 人数给少了/给多了都要拒绝：第 N+1 格必须空、第 N 格必须有人。
+    #[test]
+    fn real_wrong_headcount_is_rejected() {
+        let img = real("bench_8of10_1280x720.jpg");
+        let strip = top_strip(&img, 720);
+        assert!(locate_in(&strip, 5, 1280, 720).is_none(), "8 人却按 5 人找：第 6 格有头像，必须拒绝");
+        assert!(locate_in(&strip, 9, 1280, 720).is_none(), "8 人却按 9 人找：第 9 格是空的，必须拒绝");
     }
 
     #[test]

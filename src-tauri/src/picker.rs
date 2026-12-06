@@ -601,37 +601,58 @@ fn hero_layer(
     );
     let now = now_secs();
     // 左侧 5 行的英雄**以 LCU 的我方名单为准**（cell 顺序 = 画面上从上到下），
-    // OCR 只用来补 LCU 还没同步到的空位。
+    // OCR 只在 LCU 一个名字都没给时才顶上。
     //
     // 之前完全依赖 OCR（engine.hero_rows），两个问题：
     //  1) OCR 常只认出 4 行（日志一直是 `hero render 4 行`），第 5 行永远没有标签；
     //  2) 有人换英雄后 OCR 一时读不到 → hero_hold 沿用旧名字最长 120 秒，
     //     新头像旁边贴的是**旧英雄**的胜率 —— 用户说的「胜率对不上英雄头像」。
-    let lcu_rows: Vec<(usize, String)> = state()
+    //
+    // 行的竖直位置按「人数居中」排：客户端把队伍列表**整体居中**显示，
+    // 5 人时第一行名字在 720p 的 y=126，只有 1 人（训练模式）时这一行落在
+    // 列表正中（y≈286）。之前写死「第 idx 行从顶部数」，1 人时标签跑到第一格，
+    // 离那一行 160px —— 就是「单个英雄时默认胜率跑到第一格」。
+    // 位置用「在名单里的序号」而不是 cell 的 slot 号：人不满 5 个时 slot 号可能
+    // 不是 0,1,2… 连排，序号永远连排。
+    let (lcu_rows, ally_n): (Vec<(usize, String)>, usize) = state()
         .lock()
         .map(|s| {
-            s.rows
+            let mut ally: Vec<(i32, String)> = s
+                .rows
                 .iter()
                 .filter(|r| r.side == "ally")
-                .map(|r| ((r.slot - 1).max(0) as usize, r.name.clone()))
-                .collect()
+                .map(|r| (r.slot, r.name.clone()))
+                .collect();
+            ally.sort_by_key(|(slot, _)| *slot);
+            let n = ally.len();
+            let rows = ally.into_iter().enumerate().map(|(pos, (_, name))| (pos, name)).collect();
+            (rows, n)
         })
         .unwrap_or_default();
-    let ocr_rows = {
-        let st = app.state::<crate::Shared>();
-        let e = st.engine.lock().unwrap();
-        e.hero_rows.clone()
-    };
     let mut rows = lcu_rows;
-    for (idx, name) in ocr_rows {
-        if rows.len() >= 5 {
-            break;
+    let mut n_rows = ally_n.max(1);
+    if rows.is_empty() {
+        let mut ocr_rows = {
+            let st = app.state::<crate::Shared>();
+            let e = st.engine.lock().unwrap();
+            e.hero_rows.clone()
+        };
+        // 同一个英雄只留一份：OCR 的行号偶尔会偏，重复的名字贴到两行上
+        let mut seen: Vec<String> = Vec::new();
+        ocr_rows.retain(|(_, name)| {
+            if seen.iter().any(|n| n == name) {
+                false
+            } else {
+                seen.push(name.clone());
+                true
+            }
+        });
+        ocr_rows.sort_by_key(|(i, _)| *i);
+        if !ocr_rows.is_empty() {
+            // OCR 是按 5 行固定位置读的，只在人满 5 个时行号才有意义
+            n_rows = 5;
+            rows = ocr_rows;
         }
-        // 同一行或同一个英雄只留一份：OCR 的行号偶尔会偏
-        if rows.iter().any(|(i, n)| *i == idx || n == &name) {
-            continue;
-        }
-        rows.push((idx, name));
     }
     if rows.is_empty() {
         // LCU 和 OCR 都没给：沿用上一次（最多 HOLD_SECS），避免动画期闪一下
@@ -650,6 +671,9 @@ fn hero_layer(
             let c = cat.champions.iter().find(|c| &c.name == name)?;
             Some(serde_json::json!({
                 "idx": idx,
+                // 序号 + 总人数：前端按 (186 + (序号 - (人数-1)/2) × 80) 算竖直位置
+                "pos": idx,
+                "n": n_rows,
                 "name": c.name,
                 "wr": c.wr,
                 "tier": c.tier.clone().unwrap_or_default(),
