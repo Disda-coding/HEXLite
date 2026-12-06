@@ -59,6 +59,12 @@ pub struct Settings {
     /// 低配机模式：战斗期轮询从 150ms 放宽到 300ms，省一半 CPU；
     /// 刚见过卡位的 4 秒内仍按 150ms 全速，不影响刷新后的响应速度。
     pub low_power_mode: bool,
+    /// 选人侧边浮窗（整表）：默认关。关掉后只在替补席每张卡下面标胜率/T 级，
+    /// 不再往客户端旁边挂一整张表；打开则恢复「侧边放得下才出」的老规则。
+    pub side_panel: bool,
+    /// 替补席卡下标注：默认开，所有模式都标（侧边放得下也标）。
+    /// 关掉就没有选人期标注了，只留 side_panel 控制的浮窗。
+    pub bench_badge: bool,
     /// 更新清单地址（默认指向 GitHub Release 的 latest.json，留空即用默认）
     pub update_url: String,
     /// 启动时悄悄查一次更新
@@ -98,6 +104,8 @@ impl Default for Settings {
             dump_offer_crops: true,
             dev_mode: false,
             low_power_mode: false,
+            side_panel: false,
+            bench_badge: true,
             use_detector: true,
             capture_backend: "wgc".into(),
             capture_backend_v2: true,

@@ -647,6 +647,8 @@
     if ($('inDumpOffer')) $('inDumpOffer').checked = s.dump_offer_crops !== false;
     if ($('inDevMode')) $('inDevMode').checked = !!s.dev_mode;
     if ($('inLowPower')) $('inLowPower').checked = !!s.low_power_mode;
+    if ($('inBenchBadge')) $('inBenchBadge').checked = s.bench_badge !== false;
+    if ($('inSidePanel')) $('inSidePanel').checked = !!s.side_panel;
     // 失败留证要开发者模式才真正落盘，关着时把开关置灰，免得白勾
     if ($('inDumpOffer')) $('inDumpOffer').disabled = !s.dev_mode;
     $('inOffset').value = s.overlay_offset_y;
@@ -1378,6 +1380,8 @@
         dump_offer_crops: $('inDumpOffer') ? $('inDumpOffer').checked : true,
         dev_mode: $('inDevMode') ? $('inDevMode').checked : false,
         low_power_mode: $('inLowPower') ? $('inLowPower').checked : false,
+        side_panel: $('inSidePanel') ? $('inSidePanel').checked : false,
+        bench_badge: $('inBenchBadge') ? $('inBenchBadge').checked : true,
         overlay_offset_y: Number($('inOffset').value || 24),
         overlay_scale: Number($('inScale').value || 1),
         gear_alpha: $('inGearAlpha') ? Number($('inGearAlpha').value || 0.55) : 0.55,

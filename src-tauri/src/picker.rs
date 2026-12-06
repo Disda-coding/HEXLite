@@ -313,33 +313,79 @@ pub fn tick(app: &tauri::AppHandle) {
     };
     log_change(&sig, &format!("浮层显示 · {}", detail), false);
 
-    // 侧边到底放不放得下：放得下就照旧出侧边浮窗；放不下（客户端占满屏幕，叠加）
-    // 就收起侧边浮窗，改在替补席每张卡上标「胜率 + T 级」—— 用户要的就是这个降级。
+    // 两条通道互相独立：
+    //  - 替补席卡下标注（bench_badge，默认开）：所有模式都标，不管侧边放不放得下。
+    //    用户就是想在候选英雄头像下方直接读到胜率/T 级，那儿离手最近。
+    //  - 侧边浮窗（side_panel，默认关）：整表，老规则「侧边放得下才出」。
+    // 默认组合 = 只有卡下标注，不再往客户端旁边挂一整张表。
+    let (side_on, bench_on) = app
+        .state::<crate::Shared>()
+        .settings
+        .lock()
+        .map(|s| (s.side_panel, s.bench_badge))
+        .unwrap_or((false, true));
+
+    let bench_shown = if bench_on && !cs.bench.is_empty() {
+        try_show_bench(app, &cs.bench, &cat)
+    } else {
+        hide_bench(app);
+        false
+    };
+
+    if !side_on {
+        hide_picker(app);
+        return;
+    }
     let side_ok = app
         .get_webview_window("picker")
         .map(|w| side_room(&w) >= PICKER_W_MINI + 4.0)
         .unwrap_or(false);
-    if side_ok || cs.bench.is_empty() {
-        hide_bench(app);
+    // 侧边放得下就出；放不下时如果卡下标注已经在显示，就不再压客户端；
+    // 标注也没成功（界面还没画好）才退回浮窗，免得什么都看不到。
+    if side_ok || !bench_shown {
         show_and_place(app);
-        return;
+    } else {
+        hide_picker(app);
     }
-    hide(app);
-    let Some((cx, cy, cw, ch)) = crate::capture::client_rect() else { return };
-    // 替补席位识别要截一次图（客户区底部 40%）：人数和客户区没变就直接复用上次结果，
-    // 别每 700ms 白截一张
+}
+
+/// 在替补席每张卡下面标「胜率 + T 级」。返回是否真的显示出来了。
+/// 定位要截一次客户区底部，按（客户区 + 替补名单）缓存：名单不变就不重复截。
+fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool {
+    if bench.is_empty() {
+        hide_bench(app);
+        return false;
+    }
+    let Some((cx, cy, cw, ch)) = crate::capture::client_rect() else {
+        hide_bench(app);
+        return false;
+    };
     let sig = format!(
         "{}|{}|{}|{}|{}",
-        cx, cy, cw, ch,
-        cs.bench.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+        cx,
+        cy,
+        cw,
+        ch,
+        bench.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
     );
     let cached = {
         let g = bench_cache().lock().unwrap();
         g.as_ref().filter(|c| c.0 == sig).map(|c| (c.1.clone(), c.2))
     };
+    // 同一个签名刚失败过就等 3 秒再截：某些客户端布局可能一直识别不出来，
+    // 别每 700ms 白截一张客户区底部（两成屏幕 × 每秒 1.4 次）
+    if cached.is_none() {
+        let g = bench_fail().lock().unwrap();
+        if let Some((fsig, at)) = g.as_ref() {
+            if fsig == &sig && now_secs().saturating_sub(*at) < 3 {
+                hide_bench(app);
+                return false;
+            }
+        }
+    }
     let hit = match cached {
         Some(v) => Some(v),
-        None => crate::bench::locate(cx, cy, cw, ch, cs.bench.len()).map(|(cards, band)| {
+        None => crate::bench::locate(cx, cy, cw, ch, bench.len()).map(|(cards, band)| {
             if let Ok(mut g) = bench_cache().lock() {
                 *g = Some((sig.clone(), cards.clone(), band));
             }
@@ -348,16 +394,30 @@ pub fn tick(app: &tauri::AppHandle) {
     };
     match hit {
         Some((cards, band)) => {
+            if let Ok(mut g) = bench_fail().lock() {
+                *g = None;
+            }
             // 卡片下方到客户区底部还有多少空间：够就放卡下面，不够才压在卡片下沿
             let space_below = (cy + ch) - (band.1 + band.3);
-            show_bench(app, &cards, band, &cs.bench, &cat, space_below)
+            show_bench(app, &cards, band, bench, cat, space_below);
+            true
         }
         None => {
-            // 识别不到替补席（界面还没画好/换了布局）：退回侧边浮窗，别让用户什么都看不到
-            log_change("bench-miss", "替补席识别失败，退回侧边浮窗", false);
-            show_and_place(app);
+            // 界面还没画好 / 换了布局：这一轮先不标，3 秒后重试；缓存里不存失败结果
+            log_change("bench-miss", "替补席识别失败，本轮不标", false);
+            if let Ok(mut g) = bench_fail().lock() {
+                *g = Some((sig, now_secs()));
+            }
+            hide_bench(app);
+            false
         }
     }
+}
+
+/// 识别失败缓存：(签名, 失败时间)。同一签名 3 秒内不再截图重试。
+fn bench_fail() -> &'static Mutex<Option<(String, u64)>> {
+    static F: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
+    F.get_or_init(|| Mutex::new(None))
 }
 
 /// 替补席定位缓存：(签名, 卡矩形, 整排带)
@@ -379,15 +439,20 @@ fn set_error(app: &tauri::AppHandle, msg: &str) {
 }
 
 fn hide(app: &tauri::AppHandle) {
+    hide_picker(app);
+    hide_bench(app);
+}
+
+/// 侧边浮窗（整表）：side_panel 关着时一直是隐藏状态
+fn hide_picker(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("picker") {
         if w.is_visible().unwrap_or(false) {
             let _ = w.hide();
         }
     }
-    hide_bench(app);
 }
 
-/// 替补席标注窗：只在「侧边放不下」时出现，收起时随时可调
+/// 替补席标注窗：默认所有模式都显示，只在识别失败 / 离开选人阶段时收起
 fn hide_bench(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("bench") {
         if w.is_visible().unwrap_or(false) {
@@ -410,11 +475,15 @@ fn show_bench(
     let Some(win) = app.get_webview_window("bench") else { return };
     let dpr = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
     let (bx, by, bw, bh) = band;
-    // 卡下方还有空位就把标注放到卡下面（不挡头像）；下面贴到屏幕边才压在卡片下沿。
-    // 标注高度跟着卡片走（卡大的屏字号也能大），但有下限 20px、上限 40px：
-    // 1024 的 33px 卡至少留 20px 放两行，2560 的 84px 卡不至于只给 26px 显得太小。
-    let label_h = ((bh as f64 * 0.62) as i32).clamp(22, 40);
-    let below_px = if space_below >= 14 { (space_below - 1).min(label_h) } else { 0 };
+    // 标注一律放在卡片**下面**（用户要的就是「替补席下面标」）：替补席在客户区顶部，
+    // 卡下面是英雄原画区，空间富余。标注高度跟着卡片走（卡大的屏字号也能大），
+    // 下限 24 够放两行，上限 46 免得 2K 上离头像太远显得脱节。
+    let label_h = ((bh as f64 * 0.90) as i32).clamp(24, 46);
+    let below_px = if space_below >= 18 {
+        (space_below - 2).min(label_h)
+    } else {
+        0
+    };
     let extra_css = (below_px as f64 / dpr).round();
     let items: Vec<serde_json::Value> = cards
         .iter()

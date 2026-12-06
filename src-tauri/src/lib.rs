@@ -283,10 +283,12 @@ pub fn run() -> Result<()> {
                     let _ = tauri::async_runtime::spawn_blocking(move || pipeline::refresh_hero(&app)).await;
                 }
             });
-            // 选人助手：只在 ChampSelect 阶段显示，平时隐藏，代价是一次本地 HTTP
+            // 选人助手：只在 ChampSelect 阶段显示，平时隐藏，代价是一次本地 HTTP。
+            // 300ms 一轮：替补席的英雄会被换走/补进来，要跟游戏内识别（150~300ms）
+            // 差不多快才跟得上；识别结果按「客户区 + 替补名单」缓存，名单没变不重截图。
             let handle = app.handle().clone();
             tauri::async_runtime::spawn(async move {
-                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(700));
+                let mut ticker = tokio::time::interval(std::time::Duration::from_millis(300));
                 loop {
                     ticker.tick().await;
                     let app = handle.clone();
@@ -587,6 +589,12 @@ fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch
         if let Some(v) = patch.get("low_power_mode").and_then(|v| v.as_bool()) {
             s.low_power_mode = v;
         }
+        if let Some(v) = patch.get("side_panel").and_then(|v| v.as_bool()) {
+            s.side_panel = v;
+        }
+        if let Some(v) = patch.get("bench_badge").and_then(|v| v.as_bool()) {
+            s.bench_badge = v;
+        }
         if let Some(v) = patch.get("dump_offer_crops").and_then(|v| v.as_bool()) {
             s.dump_offer_crops = v;
         }
@@ -599,6 +607,17 @@ fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch
     }
     if let Some(a) = push_alpha {
         let _ = app.emit_to("gear", "gear-alpha", a);
+    }
+    // 关掉标注/浮窗要当场收起来，不用等下一轮轮询（最坏 700ms 才消失）
+    if patch.get("side_panel").and_then(|v| v.as_bool()) == Some(false) {
+        if let Some(w) = app.get_webview_window("picker") {
+            let _ = w.hide();
+        }
+    }
+    if patch.get("bench_badge").and_then(|v| v.as_bool()) == Some(false) {
+        if let Some(w) = app.get_webview_window("bench") {
+            let _ = w.hide();
+        }
     }
     Ok(())
 }
