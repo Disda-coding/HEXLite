@@ -478,6 +478,68 @@ fn bench_geom() -> &'static Mutex<Option<(i32, i32, i32, i32)>> {
     G.get_or_init(|| Mutex::new(None))
 }
 
+/// 最后一次推给 overlay 的队友标签 payload（用来判断要不要重排窗口）
+static LAST_HERO: OnceLock<Mutex<Option<serde_json::Value>>> = OnceLock::new();
+
+/// 上一次 OCR 到的队友行（行号, 名字）+ 时间。OCR 会因为动画/遮挡时有时无，
+/// 直接跟着它显隐就是闪；沿用一小会儿，等真的换了英雄再更新。
+fn hero_hold() -> &'static Mutex<Option<(Vec<(usize, String)>, u64)>> {
+    static H: OnceLock<Mutex<Option<(Vec<(usize, String)>, u64)>>> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(None))
+}
+
+/// 选人界面左侧的队友英雄标签：pipeline 的 OCR 只给（行号, 名字），
+/// 这里查目录补上胜率/T 级，并算出标签区在屏幕上的矩形（和
+/// `pipeline::show_hero_at` 用同一套公式：ox+312s, oy+100s, 300s × 400s）。
+/// 返回（行 JSON, 矩形(物理像素), game scale）。
+fn hero_layer(
+    app: &tauri::AppHandle,
+    cat: &Catalog,
+) -> Option<(Vec<serde_json::Value>, (i32, i32, i32, i32), f64)> {
+    let (ox, oy, s) = crate::capture::client_ui_frame()?;
+    let (ox, oy) = (ox.round() as i32, oy.round() as i32);
+    let rect = (
+        ox + (312.0 * s).round() as i32,
+        oy + (100.0 * s).round() as i32,
+        (300.0 * s).round() as i32,
+        (400.0 * s).round() as i32,
+    );
+    let now = now_secs();
+    let fresh = {
+        let st = app.state::<crate::Shared>();
+        let e = st.engine.lock().unwrap();
+        e.hero_rows.clone()
+    };
+    let rows = if !fresh.is_empty() {
+        if let Ok(mut g) = hero_hold().lock() {
+            *g = Some((fresh.clone(), now));
+        }
+        fresh
+    } else {
+        let g = hero_hold().lock().unwrap();
+        match g.as_ref() {
+            Some((r, at)) if now.saturating_sub(*at) < HOLD_SECS => r.clone(),
+            _ => return None,
+        }
+    };
+    let items: Vec<serde_json::Value> = rows
+        .iter()
+        .filter_map(|(idx, name)| {
+            let c = cat.champions.iter().find(|c| &c.name == name)?;
+            Some(serde_json::json!({
+                "idx": idx,
+                "name": c.name,
+                "wr": c.wr,
+                "tier": c.tier.clone().unwrap_or_default(),
+            }))
+        })
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some((items, rect, s))
+}
+
 /// 识别失败缓存：(签名, 失败时间)。同一签名 3 秒内不再截图重试。
 fn bench_fail() -> &'static Mutex<Option<(String, u64)>> {
     static F: OnceLock<Mutex<Option<(String, u64)>>> = OnceLock::new();
@@ -592,6 +654,13 @@ fn hide_bench(app: &tauri::AppHandle) {
     if let Ok(mut g) = bench_geom().lock() {
         *g = None;
     }
+    // 队友标签也交回 pipeline（它会自己 show_hero_at + emit hero-picks）
+    if let Ok(mut g) = LAST_HERO.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
+    }
+    if let Ok(mut g) = hero_hold().lock() {
+        *g = None;
+    }
 }
 
 /// 在替补席每张卡下面标「胜率 + T 级」。
@@ -624,6 +693,22 @@ fn show_bench(
         0
     };
     let extra_css = (below_px as f64 / dpr).round();
+    // 队友英雄标签（左侧 5 行）也画在这个窗口里：窗口取「替补席带 ∪ 标签区」的并集，
+    // 两个图层各按窗口相对坐标定位。以前两者抢同一个窗口（互相 clear + 互相挪位置）
+    // 既是闪烁的来源，也让队友标签时有时无。
+    let hero = hero_layer(app, cat);
+    let mut wx = bx;
+    let mut wy = by;
+    let mut ww = bw;
+    let mut wh = bh + below_px;
+    if let Some((_, (hx, hy, hw, hh), _)) = &hero {
+        let x1 = (wx + ww).max(hx + hw);
+        let y1 = (wy + wh).max(hy + hh);
+        wx = wx.min(*hx);
+        wy = wy.min(*hy);
+        ww = x1 - wx;
+        wh = y1 - wy;
+    }
     let items: Vec<serde_json::Value> = cards
         .iter()
         .enumerate()
@@ -641,8 +726,8 @@ fn show_bench(
             // 否则标签会被画到窗口外 x=403 处，被 overflow:hidden 整块裁掉 ——
             // 表现就是「窗口 visible、DOM 有标签、屏幕上什么都没有」。
             serde_json::json!({
-                "x": ((c.x - bx) as f64 / dpr).round(),
-                "y": ((c.y - by) as f64 / dpr).round(),
+                "x": ((c.x - wx) as f64 / dpr).round(),
+                "y": ((c.y - wy) as f64 / dpr).round(),
                 "w": (c.w as f64 / dpr).round(),
                 "h": (c.h as f64 / dpr).round(),
                 "slot": (c.slot as f64 / dpr).round(),
@@ -655,14 +740,24 @@ fn show_bench(
     // 保底 220x140：窗口只有 53x93 这种极小尺寸时，透明分层的提交在部分
     // 显卡驱动/DWM 路径下不稳定（实测出现过「窗口 visible、DOM 有内容、
     // 屏幕上什么都没有」）。多出来的部分全透明，不影响落点（标签按左上角定位）。
-    let win_w = bw.max((220.0 * dpr) as i32);
-    let win_h = (bh + below_px).max((140.0 * dpr) as i32);
+    let win_w = ww.max((220.0 * dpr) as i32);
+    let win_h = wh.max((140.0 * dpr) as i32);
     let payload = serde_json::json!({
         "cards": items,
         "below": extra_css,
         "bandH": (bh as f64 / dpr).round(),
     });
-    let geom = (bx, by, win_w, win_h);
+    // 队友标签单独一条事件：行内容 + 标签区在窗口里的原点偏移（CSS px）
+    let hero_payload = match &hero {
+        Some((rows, (hx, hy, _hw, _hh), s)) => serde_json::json!({
+            "scale": s,
+            "rows": rows,
+            "ox": ((hx - wx) as f64 / dpr).round(),
+            "oy": ((hy - wy) as f64 / dpr).round(),
+        }),
+        None => serde_json::json!({ "scale": 1.0, "rows": [], "ox": 0, "oy": 0 }),
+    };
+    let geom = (wx, wy, win_w, win_h);
     // 位置和内容都没变、窗口也还可见 → 只补推一次内容，**不动窗口**。
     // 300ms 一轮的 set_size + set_position + ShowWindow + SetWindowPos 会让透明分层
     // 重排一次，本身就是闪源；被别的窗口盖住时更糟：pipeline 的收窗逻辑 hide 一次、
@@ -670,15 +765,20 @@ fn show_bench(
     let unchanged = {
         let g = bench_geom().lock().unwrap();
         let last = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock().unwrap();
-        *g == Some(geom) && last.as_ref() == Some(&payload)
+        let lh = LAST_HERO.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        *g == Some(geom) && last.as_ref() == Some(&payload) && lh.as_ref() == Some(&hero_payload)
     };
     if unchanged && win.is_visible().unwrap_or(false) {
         // 前端按签名去重，这里重复推只是为了兜住「内容被 pipeline 清掉」的情况
         let _ = app.emit_to("overlay", "bench-labels", payload);
+        let _ = app.emit_to("overlay", "hero-picks", hero_payload);
         return;
     }
     if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
         *g = Some(payload.clone());
+    }
+    if let Ok(mut g) = LAST_HERO.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(hero_payload.clone());
     }
     if let Ok(mut g) = bench_geom().lock() {
         *g = Some(geom);
@@ -688,12 +788,16 @@ fn show_bench(
     // 差帧才说明「这块屏幕的内容真的被我们改了」。
     let selftest = !BENCH_SELFTEST.swap(true, std::sync::atomic::Ordering::SeqCst);
     let before = if selftest {
-        crate::capture::capture_rect_gdi(bx, by, win_w.min(600), win_h.min(300)).ok()
+        crate::capture::capture_rect_gdi(wx, wy, win_w.min(600), win_h.min(300)).ok()
     } else {
         None
     };
     let _ = win.set_size(tauri::PhysicalSize::new(win_w as u32, win_h as u32));
-    let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
+    let _ = win.set_position(tauri::PhysicalPosition::new(wx, wy));
+    // 窗口现在覆盖「替补席 + 左侧标签区」，面积比原来大得多：必须确认鼠标穿透和置顶
+    // 还开着，否则这块透明区域会吃掉客户端里的点击（创建时设过，但别的路径会改）
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = win.set_always_on_top(true);
     let was_visible = win.is_visible().unwrap_or(false);
     // 先让窗口在正确位置可见，再推内容：overlay 页面长期存活，事件不会丢，
     // 但先 show 能保证这一帧的窗口尺寸已经是替补席的，标签落点不会被裁。
@@ -729,14 +833,16 @@ fn show_bench(
         }
     }
     let _ = app.emit_to("overlay", "bench-labels", payload);
+    let _ = app.emit_to("overlay", "hero-picks", hero_payload);
     log::info!(
-        "bench show pos=({bx},{by}) band={}x{} win={}x{} below={} cards={} dpr={} vis={}->{} win32={}",
+        "bench show pos=({wx},{wy}) band={}x{} win={}x{} below={} cards={} hero={} dpr={} vis={}->{} win32={}",
         bw,
         bh,
         win_w,
         win_h,
         below_px,
         items.len(),
+        hero.as_ref().map(|h| h.0.len()).unwrap_or(0),
         dpr,
         was_visible,
         win.is_visible().unwrap_or(false),
@@ -746,7 +852,7 @@ fn show_bench(
     // ---- 自检：显示前后差帧，确认这块屏幕的内容真的被我们改过 ----
     if let Some(b0) = before {
         std::thread::sleep(std::time::Duration::from_millis(150));
-        match crate::capture::capture_rect_gdi(bx, by, win_w.min(600), win_h.min(300)) {
+        match crate::capture::capture_rect_gdi(wx, wy, win_w.min(600), win_h.min(300)) {
             Ok(a) => {
                 let n = (b0.data.len() / 3).min(a.data.len() / 3);
                 let mut diff = 0u32;

@@ -137,19 +137,27 @@
   }
 
   let heroSig = '';
-  // 替补席标注在屏时，overlay 这个窗口归它用：英雄标签 / 推荐卡都画在同一个窗口里，
-  // 谁后到谁把对方 clear 掉 —— 两个 300ms 的循环互相清，就是「被别的窗口盖住时闪烁」
-  // 的另一半原因。Rust 侧已经让位，这里再兜一层，保证标注不会被别的内容顶掉。
+  // 替补席标注在屏时，overlay 这个窗口由 Rust 摆成「替补席带 ∪ 左侧标签区」的并集，
+  // 两个图层各按窗口相对坐标画 —— 不再互相 clear（那正是「被别的窗口盖住时闪烁」
+  // 的另一半原因）。benchOn 只用来挡住 pipeline 那条老路的 hero-clear / 推荐卡。
   let benchOn = false;
   function renderHeroes(p) {
-    if (benchOn) return;
     const rows = (p && p.rows) || [];
-    if (!rows.length) { heroes.style.display = 'none'; return; }
-    const sig = JSON.stringify(rows.map((r) => [r.idx, r.name, Math.round(r.wr * 1000), r.tier]));
+    const ox = Number((p && p.ox) || 0);
+    const oy = Number((p && p.oy) || 0);
+    if (!rows.length) {
+      heroSig = '';
+      heroes.style.display = 'none';
+      heroes.innerHTML = '';
+      return;
+    }
+    const sig = JSON.stringify([rows.map((r) => [r.idx, r.name, Math.round(r.wr * 1000), r.tier]), ox, oy]);
     if (sig === heroSig) return;
     heroSig = sig;
-    lastSig = '';
-    clearBench();
+    if (!benchOn) {
+      lastSig = '';
+      clearBench();
+    }
     wrap.style.display = 'none';
     heroes.style.display = 'block';
     const s = p.scale || 1;
@@ -158,9 +166,10 @@
     heroes.style.setProperty('--hz-scale', Math.min(2, Math.max(0.85, s)).toFixed(3));
     heroes.innerHTML = rows
       .map((r) => {
-        const top = (13 + 79 * r.idx) * s + 15 * s;
+        // ox/oy：标签区在窗口里的原点偏移（并集窗口时非 0；pipeline 老路是 0）
+        const top = oy + (13 + 79 * r.idx) * s + 15 * s;
         const low = r.wr < 0.49 ? ' class="low"' : '';
-        return `<div class="hz" style="top:${top}px;transform:translateY(-50%)">` +
+        return `<div class="hz" style="left:${ox}px;top:${top}px;transform:translateY(-50%)">` +
           `${esc(r.name)}<b${low}>${pct(r.wr)}</b>` +
           `${r.tier ? `<i>${esc(r.tier)}</i>` : ''}</div>`;
       })
@@ -355,9 +364,8 @@
     if (sig === benchSig && benchBox.style.display === 'block') { benchOn = true; return; }
     benchSig = sig;
     benchOn = true;
-    // 与推荐浮层 / 队友标签互斥：同一时刻窗口只有一种用途
+    // 与推荐浮层互斥；**不动 heroes** —— 队友标签和标注现在共用这个并集窗口
     wrap.style.display = 'none';
-    heroes.style.display = 'none';
     benchBox.innerHTML = cards
       .map((c) => {
         const maxH = below > 0 ? below - 2 : Math.min(34, Math.round(c.h * 0.46));

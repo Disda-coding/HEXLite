@@ -2330,12 +2330,6 @@ fn run_champ_select(app: &tauri::AppHandle, state: &Shared, s: &Settings) -> boo
     if crate::capture::game_window().is_some() {
         return false;
     }
-    // 替补席标注正占着 overlay 窗口：这条路径会去 OCR 左侧英雄名并把**同一个窗口**
-    // 挪到左侧（show_hero_at），300ms 后 picker 又把它挪回顶部 —— 两个循环抢一个
-    // 窗口就是「被别的窗口盖住时闪烁」的主因。标注在屏时这里直接让位。
-    if crate::picker::bench_visible(app) {
-        return true;
-    }
     let Some((ox, oy, scale)) = capture::client_ui_frame() else {
         return false;
     };
@@ -2395,10 +2389,10 @@ fn dump_champ_select_at() {
 
 /// 选人界面：OCR 左侧 5 行英雄名，命中 ≥3 就推送胜率列表并显示；返回是否处于英雄模式
 fn try_hero_list(app: &tauri::AppHandle, state: &Shared, s: &Settings, ox: i32, oy: i32, scale: f64) -> bool {
-    // 替补席标注占着 overlay 时让位（同一个窗口不能两种用途，见 run_champ_select）
-    if crate::picker::bench_visible(app) {
-        return true;
-    }
+    // 替补席标注在屏时，overlay 窗口归 picker 摆（并集窗口，队友标签由 picker 一起画）。
+    // 这里**只做 OCR 更新 hero_rows**，不 emit、不挪窗口 —— 否则两个 300ms 循环抢同一个
+    // 窗口就是闪烁。标注不在屏（关掉/替补席空了）时走原来的老路。
+    let bench_owns = crate::picker::bench_visible(app);
     let cat = match state.catalog.lock().unwrap().clone() {
         Some(c) => c,
         None => return false,
@@ -2443,11 +2437,11 @@ fn try_hero_list(app: &tauri::AppHandle, state: &Shared, s: &Settings, ox: i32, 
         e.status = format!("选人界面 · 识别 {} / 5 个英雄", payload["rows"].as_array().map(|v| v.len()).unwrap_or(0));
         (need, e.overlay_visible)
     };
-    if need_emit {
+    if need_emit && !bench_owns {
         let _ = app.emit_to("overlay", "hero-picks", &payload);
         log::info!("英雄列表更新: {}", payload["rows"].as_array().map(|a| a.iter().map(|r| r["name"].as_str().unwrap_or("")).collect::<Vec<_>>().join(" / ")).unwrap_or_default());
     }
-    if visible {
+    if visible && !bench_owns {
         if let Err(err) = show_hero_at(app, ox, oy, scale, s) {
             log::warn!("显示英雄列表失败: {}", err);
         }
