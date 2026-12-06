@@ -1,5 +1,6 @@
 //! 轮询识别状态机与叠加层管理。
 use crate::capture::{self, RgbImage};
+use crate::catalog::Catalog;
 use crate::config::Settings;
 use crate::matcher::{match_augment, plausible_text};
 use crate::ocr::OcrEngine;
@@ -7,7 +8,7 @@ use crate::preprocess::preprocess;
 use crate::recommender::{self, Recommendation};
 use crate::Shared;
 use anyhow::Result;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager};
 
@@ -980,6 +981,49 @@ fn close_check(state: &Shared, force_fresh: bool, bump_miss: bool) -> (bool, boo
     (hint, done)
 }
 
+/// 归一化后的装备名表（按目录代次缓存，目录换了就重建）。
+/// 863 个名字每帧现算太浪费，缓存一份 `Arc<Vec<String>>`。
+fn item_name_index(state: &Shared, cat: &Catalog) -> Arc<Vec<String>> {
+    static CACHE: OnceLock<Mutex<Option<(u64, Arc<Vec<String>>)>>> = OnceLock::new();
+    let gen = state.catalog_gen.load(std::sync::atomic::Ordering::SeqCst);
+    let cell = CACHE.get_or_init(|| Mutex::new(None));
+    let mut g = cell.lock().unwrap();
+    if let Some((g0, v)) = g.as_ref() {
+        if *g0 == gen {
+            return v.clone();
+        }
+    }
+    let v: Arc<Vec<String>> = Arc::new(cat.item_names.values().map(|n| crate::catalog::normalize(n)).collect());
+    *g = Some((gen, v.clone()));
+    v
+}
+
+/// 这段 OCR 文字更像「装备名」而不是符文名吗？
+///
+/// 海克斯大乱斗里有**装备三选一**，卡片标题和符文卡长得一样，OCR 读出来的
+/// 「巫妖之祸」「遗失的章节」「卢登的回声」会被 CTC 硬凑到某个符文上
+/// （实测「巫妖之祸」凑成 66 分，和另一槽凑够 ≥2 槽 62% 就上屏了）。
+/// 判据：和装备名的相似度 ≥85，且明显高于它凑到的符文分。
+/// 「沃格勒特的巫师帽」这种**既是装备又是符文**的名字不会误伤 ——
+/// 它在符文目录里能拿 100 分，装备分超不过 100+10。
+fn looks_like_item(text: &str, item_names: &[String], aug_score: f64) -> bool {
+    let n = crate::catalog::normalize(text);
+    if n.chars().count() < 2 {
+        return false;
+    }
+    let mut best = 0.0f64;
+    for name in item_names {
+        let s = crate::catalog::similarity(&n, name);
+        if s > best {
+            best = s;
+            if best >= 100.0 {
+                break;
+            }
+        }
+    }
+    best >= 85.0 && best > aug_score + 10.0
+}
+
 /// 一轮海克斯结束（卡位消失 / 底部提示也消失 / 已离开对局）：清状态并收窗。
 ///
 /// 收窗必须 `overlay-clear` + `hide` 两步：只 hide 窗口的话 WebView2 里 DOM 还留着
@@ -1373,6 +1417,9 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         }
         let ctc_enc = state.ctc.lock().unwrap().as_ref().map(|(e, _)| e.clone());
         let mut ctc_ms_total = 0f64;
+        // 装备名表（海克斯大乱斗里有「装备三选一」，不能按符文推荐）
+        let item_names = item_name_index(state, &cat);
+        let mut item_like = 0usize;
         for c in &crops {
             let p = preprocess(&c.img, None);
             match engine.recognize(&p) {
@@ -1400,6 +1447,16 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
                         (Some(c), None) => (Some(to_match_result(c, &text, r.confidence)), true),
                         (None, None) => (None, false),
                     };
+                    // 装备三选一：这段文字更像装备名就整槽作废。
+                    // 实测「巫妖之祸」被 CTC 硬凑成某个符文 66 分，和另一槽凑够
+                    // ≥2 槽 62% 就上屏了 —— 用户看到的就是「装备被当成符文推荐」。
+                    let aug_score = m.as_ref().map(|m| m.score).unwrap_or(0.0);
+                    if looks_like_item(&text, &item_names, aug_score) {
+                        item_like += 1;
+                        raws.push((text, 0.0));
+                        obs.push(crate::stability::Observation::none());
+                        continue;
+                    }
                     if via_ctc {
                         log::debug!(
                             "CTC 命中「{}」{:.0} 分，逐字解码为「{}」",
@@ -1424,6 +1481,17 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         }
         if ctc_ms_total > 0.0 {
             log::debug!("CTC 打分 {}ms", ctc_ms_total as i64);
+        }
+        // 整排都在念装备名 = 装备选择界面：这一轮根本不是符文，按「没确认出符文」记账并收窗。
+        if item_like >= 2 {
+            log::info!("检测到装备选择界面（{} 个槽位读到装备名），不按符文推荐", item_like);
+            state.engine.lock().unwrap().status = "装备选择界面 · 不推荐符文".into();
+            drop(ocr_guard);
+            let (_, done) = close_check(state, false, true);
+            if done {
+                finish_round(app, state, true);
+            }
+            return None;
         }
     }
     let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2862,6 +2930,28 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn item_names_are_rejected_but_real_augments_survive() {
+        let items: Vec<String> = ["巫妖之祸", "遗失的章节", "卢登的回声", "爆裂魔杖", "沃格勒特的巫师帽"]
+            .iter()
+            .map(|n| crate::catalog::normalize(n))
+            .collect();
+        // 装备三选一：读到装备名、凑到的符文分又不高 → 判为装备，整槽作废
+        assert!(looks_like_item("巫妖之祸", &items, 66.0));
+        assert!(looks_like_item("遗失的章节", &items, 0.0));
+        assert!(looks_like_item("爆裂魔杖", &items, 0.0));
+        // 严重糊掉的装备名（相似度 ~71）单槽判不出来，靠「整排 ≥2 槽是装备名」那条兜底；
+        // 阈值刻意留在 85：再低就会把 OCR 糊掉的真符文名误判成装备。
+        assert!(!looks_like_item("靴捲卢登的回声", &items, 0.0));
+        // 既是装备又是符文（沃格勒特的巫师帽）：符文目录里能拿满分，不许误伤
+        assert!(!looks_like_item("沃格勒特的巫师帽", &items, 100.0));
+        // 真符文名不该被装备表勾走
+        assert!(!looks_like_item("灵魂虹吸", &items, 100.0));
+        assert!(!looks_like_item("狙神飞星", &items, 0.0));
+        // 太短的残字不下判断
+        assert!(!looks_like_item("巫", &items, 0.0));
+    }
 
     #[test]
     fn resolution_scale_keeps_2k_exact_and_scales_others() {
