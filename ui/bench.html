@@ -16,9 +16,10 @@
     box-shadow:0 2px 8px rgba(0,0,0,.7), inset 0 0 0 1px rgba(255,255,255,.10);
     border-radius:3px;
     white-space:nowrap;
-    animation:pop .18s ease-out both;
+    /* 不放入场动画：这个窗口被 WebView2 判成被遮挡/不可见时，Chromium 不推进 CSS
+       动画，animation-fill-mode:both 会把元素永远冻在 0% 的 opacity:0 上 ——
+       DOM 里明明有标签（日志 bench render n=2），屏幕上却一片透明。 */
   }
-  @keyframes pop{from{opacity:0;transform:translateY(3px)}to{opacity:1;transform:none}}
   .tag b{font-family:"Bahnschrift","DIN Condensed","Microsoft YaHei UI",sans-serif;font-weight:800;letter-spacing:0;line-height:1}
   /* 百分号小一号、压暗一点：数字是主角，符号不抢位，同一行也更紧凑 */
   .tag b em{font-style:normal;font-size:.84em;opacity:.82;margin-left:.02em}

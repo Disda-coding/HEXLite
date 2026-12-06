@@ -226,7 +226,9 @@
     box-shadow:2px 2px 0 rgba(0,0,0,.5);
     animation:pop .3s var(--pop) both;
   }
-  @keyframes pop{0%{opacity:0;transform:translateY(-50%) translateX(-8px);}100%{opacity:1;transform:translateY(-50%);}}
+  /* 关键帧不碰 opacity：窗口被判成被遮挡时 Chromium 不推进动画，fill-mode:both
+     会把整排标签永远冻在 0%（透明）—— DOM 有、屏幕上没有。 */
+  @keyframes pop{0%{transform:translateY(-50%) translateX(-8px);}100%{transform:translateY(-50%);}}
   .hz b{
     font-family:"Bahnschrift","DIN Condensed",Impact,sans-serif;
     font-size:calc(14px * var(--hz-scale, 1));font-weight:800;color:#f0c14b;letter-spacing:0;
