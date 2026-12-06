@@ -634,9 +634,6 @@ fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch
         if let Some(v) = patch.get("bench_badge").and_then(|v| v.as_bool()) {
             s.bench_badge = v;
         }
-        if let Some(v) = patch.get("fullscreen_guard").and_then(|v| v.as_bool()) {
-            s.fullscreen_guard = v;
-        }
         if let Some(v) = patch.get("render_compat").and_then(|v| v.as_bool()) {
             s.render_compat = v;
         }

@@ -180,20 +180,6 @@ pub fn tick(app: &tauri::AppHandle) {
     if now_secs() < PREVIEW_UNTIL.load(Ordering::Relaxed) {
         return;
     }
-    // 独占全屏保护：客户端自己独占全屏时 DWM 不合成桌面，透明标注会整块花屏。
-    // 和 pipeline 一样先收起来（否则两个循环会互相 show/hide）。
-    {
-        let guard = app
-            .state::<crate::Shared>()
-            .settings
-            .lock()
-            .map(|s| s.fullscreen_guard)
-            .unwrap_or(false);
-        if guard && crate::capture::fullscreen_exclusive() {
-            hide(app);
-            return;
-        }
-    }
     let cat = {
         let state = app.state::<crate::Shared>();
         let g = state.catalog.lock().unwrap();

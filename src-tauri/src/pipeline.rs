@@ -253,17 +253,6 @@ fn hide_gear(app: &tauri::AppHandle) {
     }
 }
 
-/// 同一条提示只打一次日志（独占全屏会持续很多轮，别把日志刷爆）
-fn log_change_once(key: &str, msg: &str) {
-    static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
-    let Ok(mut g) = SEEN.lock() else { return };
-    if g.iter().any(|k| k == key) {
-        return;
-    }
-    g.push(key.to_string());
-    log::warn!("{}", msg);
-}
-
 /// 定位出装窗：位置固定，不再接受拖动。
 /// 用户上次拖到的坐标（gear_pinned / gear_pos_x / gear_pos_y）优先；没有就贴游戏右上角默认位。
 /// 窗口恢复鼠标穿透，不会挡住游戏里的点击。
@@ -795,24 +784,6 @@ fn signature(crops: &[Crop]) -> u64 {
 pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
     let state = app.state::<Shared>();
     let s = state.settings.lock().unwrap().clone();
-    // 独占全屏保护：DWM 不合成桌面时，透明置顶窗口要么看不见、要么整块花屏
-    // （把未初始化的显存当内容刷出来）。与其刷噪点，不如先收起来并提示用户。
-    if s.fullscreen_guard && capture::fullscreen_exclusive() {
-        let vis = {
-            let mut e = state.engine.lock().unwrap();
-            e.in_round = false;
-            e.last_sig = None;
-            e.last_triple = None;
-            e.status = "检测到独占全屏：浮层已收起，请把游戏改成「无边框窗口」".into();
-            e.overlay_visible
-        };
-        if vis {
-            let _ = hide(app);
-        }
-        hide_gear(app);
-        log_change_once("fullscreen-exclusive", "检测到独占全屏（DWM 不合成桌面），已收起全部浮层；请把游戏改成「无边框窗口」");
-        return None;
-    }
     // 「是不是在大乱斗对局里」读的是 picker 缓存好的 LCU 快照，零成本。
     // 刻意在拿 engine 锁**之前**问：避免 engine → picker 的锁嵌套（picker 里
     // 也有拿 engine 锁的地方，虽然目前没有反向嵌套，但别给以后留坑）。
