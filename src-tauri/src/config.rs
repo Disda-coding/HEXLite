@@ -62,6 +62,9 @@ pub struct Settings {
     /// 选人侧边浮窗（整表）：默认关。关掉后只在替补席每张卡下面标胜率/T 级，
     /// 不再往客户端旁边挂一整张表；打开则恢复「侧边放得下才出」的老规则。
     pub side_panel: bool,
+    /// 迁移标记：侧边浮窗默认值从「关」改成「开」。老配置里那个 false 是旧默认，
+    /// 不代表玩家真的关过，所以一次性搬成 true；搬过之后玩家再关就照原样保存。
+    pub side_panel_v2: bool,
     /// 替补席卡下标注：默认开，所有模式都标（侧边放得下也标）。
     /// 关掉就没有选人期标注了，只留 side_panel 控制的浮窗。
     pub bench_badge: bool,
@@ -104,7 +107,8 @@ impl Default for Settings {
             dump_offer_crops: true,
             dev_mode: false,
             low_power_mode: false,
-            side_panel: false,
+            side_panel: true,
+            side_panel_v2: false,
             bench_badge: true,
             use_detector: true,
             capture_backend: "wgc".into(),
@@ -137,6 +141,13 @@ impl Settings {
             if s.capture_backend.trim().eq_ignore_ascii_case("auto") {
                 s.capture_backend = "wgc".into();
             }
+            let _ = s.save();
+        }
+        // 一次性迁移：侧边浮窗默认改成「开」。老配置里的 false 是旧默认值，
+        // 不代表玩家关过，搬过来；搬过之后玩家自己关掉就会照原样保存。
+        if !s.side_panel_v2 {
+            s.side_panel_v2 = true;
+            s.side_panel = true;
             let _ = s.save();
         }
         Ok(s)

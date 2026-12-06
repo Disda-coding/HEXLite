@@ -377,12 +377,17 @@ fn shortcut_handler(app: &tauri::AppHandle, shortcut: &tauri_plugin_global_short
     let f7 = Shortcut::new(Some(Modifiers::SHIFT), Code::F7);
     let f8 = Shortcut::new(Some(Modifiers::SHIFT), Code::F8);
     let f9 = Shortcut::new(Some(Modifiers::SHIFT), Code::F9);
+    // 裸 X：只在选人阶段注册（picker::ensure_x_hotkey 进出阶段时挂/摘），
+    // 按下就收起侧边浮窗，直到控制面板把开关重新打开
+    let x = Shortcut::new(None, Code::KeyX);
     if *shortcut == f7 {
         pipeline::toggle_visible(app);
     } else if *shortcut == f8 {
         let _ = pipeline::force_tick(app);
     } else if *shortcut == f9 {
         pipeline::hide_temporarily(app);
+    } else if *shortcut == x {
+        picker::mute_side(app);
     }
 }
 
@@ -636,16 +641,15 @@ fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch
     if let Some(a) = push_alpha {
         let _ = app.emit_to("gear", "gear-alpha", a);
     }
-    // 关掉标注/浮窗要当场收起来，不用等下一轮轮询（最坏 700ms 才消失）
+    // 关掉浮窗/标注要当场收起来，不用等下一轮轮询（最坏 300ms 才消失）。
+    // 替补席标注现在画在 overlay 窗口里，只需清内容，不能 hide 窗口（战斗浮层共用）。
     if patch.get("side_panel").and_then(|v| v.as_bool()) == Some(false) {
         if let Some(w) = app.get_webview_window("picker") {
             let _ = w.hide();
         }
     }
     if patch.get("bench_badge").and_then(|v| v.as_bool()) == Some(false) {
-        if let Some(w) = app.get_webview_window("bench") {
-            let _ = w.hide();
-        }
+        let _ = app.emit_to("overlay", "bench-clear", ());
     }
     Ok(())
 }

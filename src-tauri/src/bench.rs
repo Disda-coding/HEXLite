@@ -14,13 +14,16 @@
 
 use crate::capture::capture_rect;
 
-/// 一张替补卡（物理像素，**相对整排带的左上角**，方便直接铺进浮窗）
+/// 一张替补卡（**屏幕物理像素**，与整排带矩形同一坐标系，方便直接铺进浮窗）
 #[derive(Clone, Copy, Debug, serde::Serialize)]
 pub struct Card {
     pub x: i32,
     pub y: i32,
     pub w: i32,
     pub h: i32,
+    /// 槽位宽度（含左右缝的 pitch）。标注想比头像宽一点时以它为上限，
+    /// 这样相邻两张卡的标签最多贴住、不会叠字。
+    pub slot: i32,
 }
 
 /// 先验比例（四张真实截图拟合，误差 <1%）
@@ -39,8 +42,18 @@ pub fn locate(cx: i32, cy: i32, cw: i32, ch: i32, n: usize) -> Option<(Vec<Card>
     // 只截顶部 14%：替补席就在最上面，下面全是原画/计时
     let strip_h = ((ch as f64 * 0.14) as i32).clamp(40, ch);
     let img = capture_rect(cx, cy, cw, strip_h).ok()?;
+    // 卡和带**必须同一坐标系**：locate_in 给的都是「相对顶部横条」的坐标，
+    // 这里一起换算回屏幕坐标。以前只换算了带、没换算卡，调用方再拿
+    // 「卡.x − 带左缘」当相对坐标，算出来是 −600 多，标签整块落到窗口外被裁掉。
     let (cards, band) = locate_in(&img, n, cw, ch)?;
-    // 带矩形换算回屏幕坐标（客户区左上角 + 截图偏移）
+    let cards: Vec<Card> = cards
+        .into_iter()
+        .map(|mut c| {
+            c.x += cx;
+            c.y += cy;
+            c
+        })
+        .collect();
     Some((cards, (cx + band.0, cy + band.1, band.2, band.3)))
 }
 
@@ -259,6 +272,7 @@ pub fn locate_in(
                 y: y0,
                 w: card,
                 h: card_h,
+                slot: pitch,
             }
         })
         .collect();

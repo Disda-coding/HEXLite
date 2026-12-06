@@ -211,6 +211,8 @@ pub fn tick(app: &tauri::AppHandle) {
     log_change(&format!("phase:{phase}/{mode}"), &format!("阶段 {phase}，模式 {mode}"), false);
 
     if phase != "ChampSelect" {
+        // 离开选人就把 X 热键注销，别让它在对局里吞掉 X
+        ensure_x_hotkey(app, false);
         hide(app);
         if let Ok(mut s) = state().lock() {
             s.connected = true;
@@ -323,7 +325,10 @@ pub fn tick(app: &tauri::AppHandle) {
         .settings
         .lock()
         .map(|s| (s.side_panel, s.bench_badge))
-        .unwrap_or((false, true));
+        .unwrap_or((true, true));
+
+    // 选人阶段才挂 X 热键（侧边浮窗开着才有意义）。离开选人已在上面的分支注销。
+    ensure_x_hotkey(app, side_on);
 
     let bench_shown = if bench_on && !cs.bench.is_empty() {
         try_show_bench(app, &cs.bench, &cat)
@@ -459,6 +464,64 @@ static LAST_BENCH: OnceLock<Mutex<Option<serde_json::Value>>> = OnceLock::new();
 static BENCH_SELFTEST: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// X 热键当前是否已注册（只在选人阶段注册，离开就注销 —— 否则全局吞掉
+/// 游戏里的 X 键，对局中按 X 会失效）
+static X_HOTKEY_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 按 X 收起侧边浮窗：把 `side_panel` 真正置 false 并落盘 —— 控制台的开关
+/// 会同步显示成「关」，玩家在那儿打开就能恢复。不做内存态的「静默」，
+/// 免得界面显示开着、实际不显示，看起来像坏了。
+pub fn mute_side(app: &tauri::AppHandle) {
+    if let Ok(mut s) = app.state::<crate::Shared>().settings.lock() {
+        s.side_panel = false;
+        if let Err(e) = s.save() {
+            log::warn!("按 X 收起侧边浮窗时保存设置失败: {e}");
+        }
+    }
+    hide_picker(app);
+    // 让控制台把开关同步成「关」，别让它显示着「开」却什么都没有
+    let _ = app.emit_to("main", "settings-changed", ());
+    log::info!("侧边浮窗已按 X 收起（控制台「选人侧边浮窗」打开即恢复）");
+}
+
+/// 只在选人阶段注册 X 热键：RegisterHotKey 会全局吞掉这个键，对局中按 X 就没了。
+/// 已经是目标状态时直接返回，所以每 300ms 调用一次也没有额外开销。
+fn ensure_x_hotkey(app: &tauri::AppHandle, on: bool) {
+    use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Shortcut};
+    if on == X_HOTKEY_ON.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+    let sc = Shortcut::new(None, Code::KeyX);
+    if on {
+        match app.global_shortcut().register(sc) {
+            Ok(_) => {
+                X_HOTKEY_ON.store(true, std::sync::atomic::Ordering::SeqCst);
+                log::info!("已注册 X 热键：选人期按下收起侧边浮窗");
+            }
+            Err(e) => log::warn!("X 热键注册失败（可能被其他程序占用）: {e}"),
+        }
+    } else {
+        let _ = app.global_shortcut().unregister(sc);
+        X_HOTKEY_ON.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// 替补席标注此刻是否在屏（overlay 窗口正被它占用）。
+/// pipeline 的选人界面分支收窗前要问一句：overlay 是共用的，整窗 clear/hide 会把标注一起抹掉。
+pub fn bench_visible(app: &tauri::AppHandle) -> bool {
+    let on = app
+        .state::<crate::Shared>()
+        .settings
+        .lock()
+        .map(|s| s.bench_badge)
+        .unwrap_or(false);
+    on && LAST_BENCH
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .map(|g| g.is_some())
+        .unwrap_or(false)
+}
+
 /// 替补席标注：收起时只清内容，**不动窗口本身** —— overlay 是战斗浮层共用的，
 /// 贸然 hide 会把刚上屏的推荐浮层关掉。
 fn hide_bench(app: &tauri::AppHandle) {
@@ -519,6 +582,7 @@ fn show_bench(
                 "y": ((c.y - by) as f64 / dpr).round(),
                 "w": (c.w as f64 / dpr).round(),
                 "h": (c.h as f64 / dpr).round(),
+                "slot": (c.slot as f64 / dpr).round(),
                 "wr": wr,
                 "tier": tier,
             })

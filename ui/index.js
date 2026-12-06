@@ -1428,6 +1428,9 @@
   };
 
   if (T && T.event) T.event.listen('data-progress', refreshState);
+  // 游戏里按 X 收起侧边浮窗时，Rust 会把 side_panel 置 false 并通知这里，
+  // 让「选人侧边浮窗」开关跟着变成「关」—— 不然界面显示开着、实际不显示。
+  if (T && T.event) T.event.listen('settings-changed', refreshState);
   refreshState();
   setInterval(refreshState, 1000);
 

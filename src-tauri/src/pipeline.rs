@@ -2341,8 +2341,14 @@ fn run_champ_select(app: &tauri::AppHandle, state: &Shared, s: &Settings) -> boo
         need
     };
     if need_clear {
-        let _ = app.emit_to("overlay", "overlay-clear", ());
-        let _ = hide(app);
+        let _ = app.emit_to("overlay", "hero-clear", ());
+        // 替补席胜率标注就画在 overlay 这个窗口里（见 picker::show_bench）。
+        // 选人阶段英雄列表没认出来是常态，这里若整窗 overlay-clear + hide，
+        // 每 300ms 就把刚上屏的替补席标注清一次（日志里 vis=false->true 反复出现）。
+        if !crate::picker::bench_visible(app) {
+            let _ = app.emit_to("overlay", "overlay-clear", ());
+            let _ = hide(app);
+        }
     }
     true
 }

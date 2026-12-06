@@ -308,30 +308,36 @@
     const p = wr * 100;
     return p >= 54 ? 'hi' : p >= 51 ? 'good' : p >= 49 ? 'mid' : 'low';
   }
-  function blayout(card, maxH) {
-    const w = Math.max(8, Math.round(card.w - 2));
+  /* 排版：在「槽位宽」里塞下最大的字。两种排法各算一遍取字大的那个：
+       单行「48.9% T3」；两行「48.9% / T3」。
+     以前上限卡在 20px 且只试单行，窄槽位下只能压到 8.5px，看不清。 */
+  function blayout(card, slotW, maxH) {
+    const w = Math.max(8, Math.round(slotW - 1));
     if (w < 8 || maxH < 9) return null;
     const pct = (card.wr * 100).toFixed(1) + '%';
     const tier = card.tier ? String(card.tier) : '';
     const pad = w >= 40 ? 6 : 3;
-    const fsMax1 = Math.min(20, maxH * 0.62);
-    for (let fs = fsMax1; fs >= 8.5; fs -= 0.5) {
+
+    let one = null;
+    for (let fs = Math.min(26, maxH * 0.78); fs >= 8.5; fs -= 0.5) {
       const need = tier
-        ? btextW(pct, fs) + btextW(tier, fs * 0.8) + 6 + pad + 5
+        ? btextW(pct, fs) + btextW(tier, fs * 0.8) + 5 + pad + 4
         : btextW(pct, fs) + pad;
-      if (need <= w - 1) {
-        return { w, hgt: Math.min(Math.round(maxH), Math.round(fs * 1.45) + 5), fs, tierFs: fs * 0.8, two: false };
-      }
+      if (need <= w - 1) { one = { fs: fs, hgt: Math.min(maxH, Math.round(fs * 1.5) + 5) }; break; }
     }
-    const fsMax2 = Math.min(13, maxH / 2.2);
-    for (let fs = fsMax2; fs >= 7; fs -= 0.5) {
+    let two = null;
+    const twoMax = Math.min(26, (maxH - 4) / 2.25);
+    for (let fs = twoMax; fs >= 7; fs -= 0.5) {
       const okMain = btextW(pct, fs) + 2 <= w;
-      const okTier = !tier || btextW(tier, fs * 0.82) + 2 <= w;
-      if (okMain && okTier) {
-        return { w, hgt: Math.min(Math.round(maxH), Math.round(fs * 2.2) + 3), fs, tierFs: fs * 0.82, two: true };
-      }
+      const okTier = !tier || btextW(tier, fs * 0.85) + 2 <= w;
+      if (okMain && okTier) { two = { fs: fs, hgt: Math.min(maxH, Math.round(fs * 2.25) + 4) }; break; }
     }
-    return { w, hgt: Math.min(Math.round(maxH), 18), fs: 7, tierFs: 7 * 0.82, two: true, dropPct: true };
+    // 两行的字明显更大就用两行（窄卡上这是唯一能看清的方式）；否则单行更整齐
+    if (two && (!one || two.fs > one.fs + 0.5)) {
+      return { w: w, hgt: two.hgt, fs: two.fs, tierFs: two.fs * 0.85, two: true };
+    }
+    if (one) return { w: w, hgt: one.hgt, fs: one.fs, tierFs: one.fs * 0.8, two: false };
+    return { w: w, hgt: Math.min(maxH, 18), fs: 7, tierFs: 7 * 0.85, two: true, dropPct: true };
   }
 
   function renderBench(p) {
@@ -339,7 +345,7 @@
     if (!cards.length) { clearBench(); return; }
     const below = Number(p.below || 0);
     const bandH = Number(p.bandH || 0);
-    const sig = JSON.stringify([cards.map((c) => [c.x, c.w, c.h, Math.round(c.wr * 1000), c.tier]), below]);
+    const sig = JSON.stringify([cards.map((c) => [c.x, c.w, c.h, Math.round(c.slot || 0), Math.round(c.wr * 1000), c.tier]), below]);
     if (sig === benchSig && benchBox.style.display === 'block') return;
     benchSig = sig;
     // 与推荐浮层 / 队友标签互斥：同一时刻窗口只有一种用途
@@ -348,14 +354,18 @@
     benchBox.innerHTML = cards
       .map((c) => {
         const maxH = below > 0 ? below - 2 : Math.min(34, Math.round(c.h * 0.46));
-        const L = blayout(c, maxH);
+        // 宽度严格等于卡片宽：比卡片宽会压到相邻槽位，也容易被窗口右缘裁掉。
+        const slotW = c.w;
+        const L = blayout(c, slotW, maxH);
         if (!L) return '';
         const pct = L.dropPct ? (c.wr * 100).toFixed(0) : (c.wr * 100).toFixed(1) + '%';
         const pctHtml = L.dropPct ? pct : pct.replace('%', '<em>%</em>');
         const tier = c.tier ? `<i style="font-size:${L.tierFs.toFixed(1)}px">${esc(c.tier)}</i>` : '';
         const top = below > 0 ? bandH + 2 : Math.round(c.h - L.hgt);
+        // 在卡片上居中，而不是左对齐：左对齐时宽度差会全都甩到右边，看着像错位
+        const left = Math.round(c.x + (c.w - L.w) / 2);
         const style =
-          `left:${Math.round(c.x + 1)}px;top:${Math.round(top)}px;` +
+          `left:${left}px;top:${Math.round(top)}px;` +
           `width:${L.w}px;height:${L.hgt}px;font-size:${L.fs.toFixed(1)}px`;
         return `<div class="tag ${bcls(c.wr)}${L.two ? ' two' : ''}" style="${style}">` +
           `<b>${pctHtml}</b>${tier}</div>`;
