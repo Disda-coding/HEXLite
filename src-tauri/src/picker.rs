@@ -338,6 +338,13 @@ fn hide(app: &tauri::AppHandle) {
 /// 贴客户端窗口右侧（右边放不下就退回左侧），竖直居上。
 /// 尺寸交给 picker_fit 命令按内容量测后收紧 —— 700ms 一轮的轮询如果
 /// 在这里再 set_size，会把页面算好的高度覆盖回去，又变回裁切。
+///
+/// 三种落点，优先级固定（右 → 左 → 压边）：
+///   1) 右边空位够放：贴右侧 10px 处（不够 10px 就贴屏幕右缘，但仍留 4px 不碰屏边）；
+///   2) 右边不够、左边够：贴左侧；
+///   3) 两边都不够（客户端全屏）：只能压在一侧 —— 全屏时物理上不存在「侧边」。
+/// 宽度由 fit_height 决定：320 放不进侧边、152 放得进时会先切迷你档再来贴边，
+/// 所以 1366×768 笔记本 + 窗口化客户端这种场景不会盖住客户端。
 fn show_and_place(app: &tauri::AppHandle) {
     let Some(w) = app.get_webview_window("picker") else {
         return;
@@ -347,14 +354,20 @@ fn show_and_place(app: &tauri::AppHandle) {
     let (mut x, mut y) = (40, 120);
     if let Some((cx, cy, cw, _ch)) = crate::capture::client_rect() {
         let (sw, _sh) = crate::capture::screen_size();
-        // 默认贴右边；右边出屏再退回左边，两边都放不下就压到屏幕右缘内侧。
-        // 用物理宽度算，别再拿 CSS 的 320 去比（高 DPI 下会挤到屏外）。
-        x = cx + cw + 10;
-        if x + ww > sw {
+        let gap_r = sw - (cx + cw);
+        let gap_l = cx;
+        if gap_r >= ww + 4 {
+            x = cx + cw + 10;
+            if x + ww > sw {
+                x = sw - ww - 4;
+            }
+        } else if gap_l >= ww + 4 {
             x = cx - ww - 10;
             if x < 0 {
-                x = (sw - ww - 8).max(0);
+                x = 4;
             }
+        } else {
+            x = (sw - ww - 8).max(0);
         }
         y = cy + 64;
     }
@@ -362,6 +375,18 @@ fn show_and_place(app: &tauri::AppHandle) {
     if !w.is_visible().unwrap_or(false) {
         let _ = w.show();
     }
+}
+
+/// 客户端两侧能腾出的最大宽度（CSS px，已扣掉 4px 屏边余量）。
+/// 客户端全屏或拿不到客户区时返回 0 —— 也就是「没有侧边可用」。
+fn side_room(w: &tauri::WebviewWindow) -> f64 {
+    let dpr = w.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
+    let Some((cx, _cy, cw, _ch)) = crate::capture::client_rect() else {
+        return 0.0;
+    };
+    let (sw, _sh) = crate::capture::screen_size();
+    let room_phys = (sw - (cx + cw)).max(cx) - 4;
+    (room_phys.max(0) as f64) / dpr
 }
 
 /// 选人浮层按内容实测高度自适配：页面布局完成后把需要的高度报过来，
@@ -386,14 +411,17 @@ pub fn fit_height(
     let y = w.outer_position().map(|p| p.y as f64).unwrap_or(0.0);
     // outer_position / screen_size 都是物理像素，换回 CSS px，底部留 12px 余量
     let max_h = ((sh as f64 - y) / dpr - 12.0).max(200.0);
-    // 切迷你档的两种情形：
+    // 切迷你档的三种情形：
     //  1) 屏太矮（可用高度 < 520 CSS px）：1024×576@100% 只有 500，整表压到紧凑档
     //     剩 6px 余量、任何一行多出来就被裁 —— 直接上迷你档，别先闪一帧被裁的紧凑排版；
-    //  2) 紧凑排版试过仍装不下（留 2px 容差）。
+    //  2) 紧凑排版试过仍装不下（留 2px 容差）；
+    //  3) 客户端侧边放不下 320、但放得下 152：切窄档去贴边，别糊在客户端上。
     // 1366×768@125%（可用 532）装得下紧凑档 494，就不降级，名字照样显示。
     const MINI_MAX_H: f64 = 520.0;
+    let room = side_room(&w);
     let small_screen = max_h < MINI_MAX_H && need > 300.0;
-    let need_mini = !mini && (small_screen || (compact && need > max_h - 2.0));
+    let too_wide_for_side = room > 0.0 && room < PICKER_W_CSS + 4.0 && room >= PICKER_W_MINI + 4.0;
+    let need_mini = !mini && (small_screen || (compact && need > max_h - 2.0) || too_wide_for_side);
     let need_compact = !need_mini && need > max_h && !compact;
     // 首次切迷你档时页面还没收到新宽度（它上报的是当前宽度），所以这一轮直接给
     // PICKER_W_MINI；之后用页面传上来的宽度做钳制，别把宽度越改越乱

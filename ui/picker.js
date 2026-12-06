@@ -142,9 +142,13 @@ function render(s) {
   stamp.textContent = "";
   foot.textContent = s.updated_at ? new Date(s.updated_at * 1000).toLocaleTimeString("zh-CN", { hour12: false }) : "";
 
-  const ally = s.rows.filter((r) => r.side === "ally");
-  const enemy = s.rows.filter((r) => r.side === "enemy");
-  const bench = s.rows.filter((r) => r.side === "bench");
+  // 每组内按胜率从高到低排：浮窗是「这局谁强」的读数，位置顺序（1~5 号位）没有
+  // 参考价值 —— 高胜率的排最上面，迷你档两列排时也是先看到最能打的。
+  // V8 的 sort 稳定，同胜率保持原来的顺序。
+  const byWrDesc = (a, b) => (b.wr || 0) - (a.wr || 0);
+  const ally = s.rows.filter((r) => r.side === "ally").sort(byWrDesc);
+  const enemy = s.rows.filter((r) => r.side === "enemy").sort(byWrDesc);
+  const bench = s.rows.filter((r) => r.side === "bench").sort(byWrDesc);
 
   if (!ally.length && !enemy.length && !bench.length) {
     body.innerHTML = `<div class="empty"><b>${s.phase === "ChampSelect" ? "等待英雄锁定" : "等待进入选人"}</b>
