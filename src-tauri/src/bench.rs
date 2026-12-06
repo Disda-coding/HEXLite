@@ -15,7 +15,7 @@
 use crate::capture::capture_rect;
 
 /// 一张替补卡（**屏幕物理像素**，与整排带矩形同一坐标系，方便直接铺进浮窗）
-#[derive(Clone, Copy, Debug, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
 pub struct Card {
     pub x: i32,
     pub y: i32,

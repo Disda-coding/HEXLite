@@ -385,11 +385,20 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
     // 客户端窗口刚被移动：缓存/兜底里的卡位都属于旧位置，继续画必然错位。
     // 这一轮先清干净并收起，下一轮窗口稳定后重新截屏定位；拖动过程中宁可不标，
     // 也不要把上一位置的胜率贴到新窗口的英雄下面。
-    let moved = {
+    let (moved, settling) = {
         let mut g = last_client_rect().lock().unwrap();
-        let changed = g.as_ref().map(|p| p != &rect_key).unwrap_or(false);
-        *g = Some(rect_key.clone());
-        changed
+        let now = std::time::Instant::now();
+        match g.as_ref() {
+            Some((p, _)) if p == &rect_key => (false, now.duration_since(g.as_ref().unwrap().1) < SETTLE),
+            Some(_) => {
+                *g = Some((rect_key.clone(), now));
+                (true, false)
+            }
+            None => {
+                *g = Some((rect_key.clone(), now));
+                (false, true)
+            }
+        }
     };
     if moved {
         if let Ok(mut c) = bench_cache().lock() {
@@ -404,8 +413,15 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
         if let Ok(mut h) = hero_hold().lock() {
             *h = None;
         }
+        if let Ok(mut p) = bench_pending().lock() {
+            *p = None;
+        }
         log_change("bench-moved", "客户端窗口移动，标注已收起并重新定位", false);
         hide_bench(app);
+        return false;
+    }
+    // 窗口还在抖（拖动没停）：先别截，截到的可能是半新半旧的一帧。
+    if settling {
         return false;
     }
     let sig = format!(
@@ -428,19 +444,58 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
             }
         }
     }
+    // 定位结果要过两道关才认：
+    //  1) 截图期间窗口不能再动（读 rect → 截屏之间有几十毫秒，拖动时必然踩中）；
+    //  2) 连续两次定位结果完全一致 —— 窗口刚停下时合成器可能还端着旧帧，
+    //     单帧认下就会把错位写进缓存，而缓存是按 rect_key 索引的，
+    //     一错就错到下次移动/换人（用户说的「稍微移动一下就一直错位」）。
+    let mut raced = false;
+    let mut pending_only = false;
     let hit = if blocked {
         None
     } else {
         match cached {
             Some(v) => Some(v),
-            None => crate::bench::locate(cx, cy, cw, ch, bench.len()).map(|(cards, band)| {
-                if let Ok(mut g) = bench_cache().lock() {
-                    *g = Some((sig.clone(), cards.clone(), band));
+            None => match crate::bench::locate(cx, cy, cw, ch, bench.len()) {
+                Some((cards, band)) => {
+                    let now_key = crate::capture::client_rect().map(|(x, y, w, h)| format!("{x}|{y}|{w}|{h}"));
+                    if now_key.as_deref() != Some(rect_key.as_str()) {
+                        raced = true;
+                        None
+                    } else {
+                        let mut p = bench_pending().lock().unwrap();
+                        let agree = p
+                            .as_ref()
+                            .map(|(s, c, b)| s == &sig && c == &cards && *b == band)
+                            .unwrap_or(false);
+                        if agree {
+                            *p = None;
+                            if let Ok(mut g) = bench_cache().lock() {
+                                *g = Some((sig.clone(), cards.clone(), band));
+                            }
+                            Some((cards, band))
+                        } else {
+                            *p = Some((sig.clone(), cards.clone(), band));
+                            pending_only = true;
+                            None
+                        }
+                    }
                 }
-                (cards, band)
-            }),
+                None => None,
+            },
         }
     };
+    if raced {
+        log_change("bench-race", "截图期间客户端窗口移动，本轮定位作废（不写缓存）", false);
+        hide_bench(app);
+        return false;
+    }
+    if pending_only {
+        // 还不确定：既不画也不写失败闸门，下一轮再截一次对一下。
+        // 刻意不 hide —— 现在屏上的标注可能还是对的，收一下反而闪。
+        log_change("bench-pending", "替补席定位待二次确认", false);
+        return false;
+    }
     match hit {
         Some((cards, band)) => {
             if let Ok(mut g) = bench_fail().lock() {
@@ -613,10 +668,21 @@ fn bench_fail() -> &'static Mutex<Option<(String, u64)>> {
     F.get_or_init(|| Mutex::new(None))
 }
 
-/// 上一次看到的客户端客户区矩形签名。窗口一移动，旧卡位/旧兜底坐标全部作废。
-fn last_client_rect() -> &'static Mutex<Option<String>> {
-    static R: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+/// 上一次看到的客户端客户区矩形签名 + 变成这个矩形的时间。
+/// 窗口一移动，旧卡位/旧兜底坐标全部作废；刚停下的一小段时间内也别截（还在抖）。
+fn last_client_rect() -> &'static Mutex<Option<(String, std::time::Instant)>> {
+    static R: OnceLock<Mutex<Option<(String, std::time::Instant)>>> = OnceLock::new();
     R.get_or_init(|| Mutex::new(None))
+}
+
+/// 窗口矩形稳定多久才允许截屏定位（毫秒）。
+const SETTLE: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// 上一次定位出来、还没被第二次确认的结果（签名, 卡矩形, 带）。
+/// 两次完全一致才写进 `bench_cache`。
+fn bench_pending() -> &'static Mutex<Option<(String, Vec<crate::bench::Card>, (i32, i32, i32, i32))>> {
+    static P: OnceLock<Mutex<Option<(String, Vec<crate::bench::Card>, (i32, i32, i32, i32))>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(None))
 }
 
 /// 替补席定位缓存：(签名, 卡矩形, 整排带)

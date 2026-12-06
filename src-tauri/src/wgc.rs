@@ -452,15 +452,23 @@ pub fn capture_rect(x: i32, y: i32, w: i32, h: i32) -> Result<RgbImage> {
     let target = pick_target(x, y, w, h);
 
     let mut guard = GRABBER.lock().unwrap_or_else(|e| e.into_inner());
-    // 目标或尺寸变了就重建会话（重建有 ~100ms 开销，只在切换时付一次）
+    // 目标、尺寸或**位置**变了就重建会话（重建有 ~100ms 开销，只在切换时付一次）。
+    //
+    // 位置必须一起比：`grab()` 用的是建会话时记下的 `origin` 去把屏幕坐标换算成
+    // 帧内坐标，会话不重建的话，窗口每挪 1px 后面所有裁剪就整体偏 1px ——
+    // 表现就是「窗口稍微移动一下，识别出来的卡位就错位」。
     let stale = match guard.as_ref() {
         Some(g) => g.target != target || {
-            // 窗口可能被拉伸：尺寸不符时也重建，否则裁剪会越界。
-            // 容差 2px：DWM 的扩展边框和 item.Size() 之间偶尔差一个像素，
-            // 用严格相等会导致每帧都重建会话（比不建还慢）。
             match target {
                 Target::Window(hwnd) => window_frame(HWND(hwnd as *mut core::ffi::c_void))
-                    .map(|(_, _, cw, ch)| (cw - g.size.0).abs() > 2 || (ch - g.size.1).abs() > 2)
+                    .map(|(ox, oy, cw, ch)| {
+                        // 尺寸容差 2px：DWM 的扩展边框和 item.Size() 之间偶尔差一个像素，
+                        // 用严格相等会导致每帧都重建会话（比不建还慢）。位置必须严格相等。
+                        (cw - g.size.0).abs() > 2
+                            || (ch - g.size.1).abs() > 2
+                            || ox != g.origin.0
+                            || oy != g.origin.1
+                    })
                     .unwrap_or(true),
                 Target::Monitor(_) => false,
             }
