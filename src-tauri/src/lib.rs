@@ -182,7 +182,6 @@ pub fn run() -> Result<()> {
             pipeline::prewarm_overlay(app.handle());
             pipeline::create_gear(app.handle())?;
             picker::create_picker(app.handle())?;
-            picker::create_bench(app.handle())?;
 
             // ---- 系统托盘：点窗口 X 只是收进托盘，真正退出走托盘右键「退出」----
             let tray_show = tauri::menu::MenuItemBuilder::with_id("tray-show", "打开控制台").build(app)?;
@@ -362,7 +361,6 @@ pub fn run() -> Result<()> {
             ui_debug,
             gear_fit,
             picker_fit,
-            picker::bench_ready,
             get_picker_state,
             picker_preview,
             relaunch_as_admin,
@@ -415,7 +413,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// 真正退出：停识别、收起所有浮窗，再结束进程。
 /// 只有托盘右键「退出 HexLite」走到这里；窗口 X 是收进托盘，不会退出。
 fn quit_app(app: &tauri::AppHandle) {
-    for label in ["main", "overlay", "gear", "picker", "bench"] {
+    for label in ["main", "overlay", "gear", "picker"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }

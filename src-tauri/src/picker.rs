@@ -452,41 +452,27 @@ fn hide_picker(app: &tauri::AppHandle) {
     }
 }
 
-/// 标注窗页面是否已经跑起来（CSS/JS 就绪）。WebView2 在窗口没显示过时可能还没初始化，
-/// 这时 emit 出去的事件没人接，窗口就算 show 出来也是空的。
-pub static BENCH_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 前端 bench.js 载入完成后回调，标记「可以收事件了」。
-/// 顺手把最后一次算好的标注再推一遍：页面初始化晚于第一次 emit 时，那一帧是丢的。
-#[tauri::command]
-pub fn bench_ready(app: tauri::AppHandle) {
-    BENCH_READY.store(true, std::sync::atomic::Ordering::SeqCst);
-    log::info!("[ui] bench 标注窗就绪");
-    let last = LAST_BENCH
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .ok()
-        .and_then(|g| g.clone());
-    if let Some(p) = last {
-        let _ = app.emit_to("bench", "bench-labels", p);
-    }
-}
-
-/// 最后一次推给标注窗的 payload（页面就绪后补推一次用）
+/// 最后一次推给 overlay 的标注 payload（窗口重建后可以补推一次）
 static LAST_BENCH: OnceLock<Mutex<Option<serde_json::Value>>> = OnceLock::new();
 
-/// 替补席标注窗：默认所有模式都显示，只在识别失败 / 离开选人阶段时收起
+/// 替补席标注：收起时只清内容，**不动窗口本身** —— overlay 是战斗浮层共用的，
+/// 贸然 hide 会把刚上屏的推荐浮层关掉。
 fn hide_bench(app: &tauri::AppHandle) {
-    if let Some(w) = app.get_webview_window("bench") {
-        if w.is_visible().unwrap_or(false) {
-            let _ = w.hide();
-        }
+    let _ = app.emit_to("overlay", "bench-clear", ());
+    if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
+        *g = None;
     }
 }
 
-/// 在替补席每张卡上标「胜率 + T 级」。
+/// 在替补席每张卡下面标「胜率 + T 级」。
 /// 卡片位置来自 bench::locate() 的运行时识别（不写死坐标），坐标换算成 CSS px 后
-/// 交给前端绝对定位；窗口就是整排的带，尺寸随卡片走。
+/// 交给前端绝对定位；窗口就是「整排卡 + 卡下余量」。
+///
+/// 为什么画在 overlay 窗口里，而不是另开一个 "bench" 小窗：
+/// 实测那个独立透明小窗在 WebView2 下 show() 返回成功、DOM 也渲染了（日志
+/// bench render n=2），屏幕上却一片空 —— 外部探测它的 WS_VISIBLE 被反复清掉，
+/// PrintWindow 抓出来全 0 像素。overlay 是战斗浮层一直在用的窗口，显示与绘制
+/// 已被验证可靠，标注直接搭它，绕开整类「新窗口不可见」的坑。
 fn show_bench(
     app: &tauri::AppHandle,
     cards: &[crate::bench::Card],
@@ -495,7 +481,7 @@ fn show_bench(
     cat: &Catalog,
     space_below: i32,
 ) {
-    let Some(win) = app.get_webview_window("bench") else { return };
+    let Some(win) = app.get_webview_window("overlay") else { return };
     let dpr = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
     let (bx, by, bw, bh) = band;
     // 标注一律放在卡片**下面**（用户要的就是「替补席下面标」）：替补席在客户区顶部，
@@ -530,88 +516,39 @@ fn show_bench(
             })
         })
         .collect();
-    let _ = win.set_size(tauri::PhysicalSize::new(bw as u32, (bh + below_px) as u32));
+    // 窗口尺寸用物理像素；页面里是 CSS px，二者差一个 dpr（上面已经换算过）
+    let _ = win.set_size(tauri::PhysicalSize::new(
+        bw.max(1) as u32,
+        (bh + below_px).max(1) as u32,
+    ));
     let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
-    let _ = win.set_always_on_top(true);
-    let _ = win.set_ignore_cursor_events(true);
-    let payload = serde_json::json!({ "cards": items, "below": extra_css, "bandH": (bh as f64 / dpr).round() });
+    let payload = serde_json::json!({
+        "cards": items,
+        "below": extra_css,
+        "bandH": (bh as f64 / dpr).round(),
+    });
     if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
         *g = Some(payload.clone());
     }
-    let _ = app.emit_to("bench", "bench-labels", payload);
     let was_visible = win.is_visible().unwrap_or(false);
+    // 先让窗口在正确位置可见，再推内容：overlay 页面长期存活，事件不会丢，
+    // 但先 show 能保证这一帧的窗口尺寸已经是替补席的，标签落点不会被裁。
     if !was_visible {
-        let r = win.show();
-        if let Err(e) = r {
+        if let Err(e) = win.show() {
             log::warn!("bench 显示失败: {e}");
         }
     }
-    // Tauri 的 show() 在「创建时 visible(false) + WebView2」这种组合下偶尔不落地
-    // （实测外部 ShowWindow 也改不动它的 WS_VISIBLE）。直接用 Win32 兜底，
-    // 顺带把 z 序钉到 TOPMOST 最上层 —— 标注窗压在客户端画面里，被盖住就等于没显示。
-    let mut win32_vis = None;
-    if let Ok(h) = win.hwnd() {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            SetWindowPos, ShowWindow, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            SWP_SHOWWINDOW, SW_SHOWNOACTIVATE,
-        };
-        // tauri 用的是另一个 windows crate 版本，HWND 类型不通用，拿裸指针重新包一层
-        let h = windows::Win32::Foundation::HWND(h.0 as *mut core::ffi::c_void);
-        unsafe {
-            let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-            let _ = SetWindowPos(
-                h,
-                HWND_TOPMOST,
-                0,
-                0,
-                0,
-                0,
-                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
-            );
-        }
-        win32_vis = Some(win.is_visible().unwrap_or(false));
-    }
-    // 标注窗是压在客户端**画面上**的，z 序错了就完全看不见（侧边浮窗在客户端外面，
-    // 所以没这个问题）。客户端自己有时也置顶，先关再开一次，让它落到置顶层最上面。
-    let _ = win.set_always_on_top(false);
-    let _ = win.set_always_on_top(true);
-    // 诊断：窗口在不在、多大、页面就绪没 —— 用户报「没标注」时看这条就知道卡在哪一步
+    let _ = app.emit_to("overlay", "bench-labels", payload);
     log::info!(
-        "bench show pos=({bx},{by}) size={}x{} below={} cards={} dpr={} ready={} vis={}->{} win32={:?}",
+        "bench show pos=({bx},{by}) size={}x{} below={} cards={} dpr={} vis={}->{}",
         bw,
         bh + below_px,
         below_px,
         items.len(),
         dpr,
-        BENCH_READY.load(std::sync::atomic::Ordering::SeqCst),
         was_visible,
-        win.is_visible().unwrap_or(false),
-        win32_vis
+        win.is_visible().unwrap_or(false)
     );
-}
-
-/// 替补席标注窗：透明、置顶、不拦鼠标（和其它浮窗一致）
-pub fn create_bench(app: &tauri::AppHandle) -> tauri::Result<()> {
-    use tauri::{WebviewUrl, WebviewWindowBuilder};
-    let win = WebviewWindowBuilder::new(app, "bench", WebviewUrl::App("bench.html".into()))
-        .title("HexLite Bench")
-        .inner_size(600.0, 90.0)
-        .decorations(false)
-        .transparent(true)
-        .always_on_top(true)
-        .skip_taskbar(true)
-        .resizable(false)
-        .focusable(false)
-        .visible(false)
-        .shadow(false)
-        .build()?;
-    win.set_ignore_cursor_events(true)?;
-    // WebView2 有时要等窗口「显示过一次」才真正加载页面：先挪到屏幕外闪一下再藏起来，
-    // 保证选人阶段第一次 emit 就有人接（否则标注窗 show 出来是全空的）。
-    let _ = win.set_position(tauri::PhysicalPosition::new(-32000, -32000));
-    let _ = win.show();
-    let _ = win.hide();
-    Ok(())
 }
 
 /// 贴客户端窗口右侧（右边放不下就退回左侧），竖直居上。

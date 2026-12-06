@@ -432,3 +432,4 @@ mod tests {
         assert!(locate_in(&img, 1, 1280, 720).is_none(), "空槽不该标");
     }
 }
+

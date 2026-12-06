@@ -144,6 +144,7 @@
     if (sig === heroSig) return;
     heroSig = sig;
     lastSig = '';
+    clearBench();
     wrap.style.display = 'none';
     heroes.style.display = 'block';
     const s = p.scale || 1;
@@ -222,6 +223,7 @@
     const first = !lastSig;
     lastSig = sig;
     clearHeroes();
+    clearBench();
     dbg('render ' + rec.candidates.length + ' 项');
 
     const cands = rec.candidates.slice().sort((a, b) => a.slot - b.slot);
@@ -282,12 +284,107 @@
     }
   }
 
+  /* ---- 替补席卡下标注 ------------------------------------------------
+     原先是单开一个 "bench" 小窗画的。实测那个窗口在 WebView2 里 show() 报成功、
+     DOM 也渲染了，屏幕上却一片空（WS_VISIBLE 被反复清掉、PrintWindow 全 0 像素），
+     所以改成画在 overlay 自己身上：overlay 是战斗浮层一直在用的窗口，可靠。
+     Rust 把窗口摆成「整排候选卡 + 卡下余量」，这里按 CSS px 绝对定位，不做猜测。
+
+     自适应（任何分辨率、任何人数都不溢出/不叠字）：
+       1) 徽章宽度恒等于卡片宽度（左右各让 1px）——卡片之间本来有缝，不可能叠；
+       2) 先试一行「51.8% T1」，放不下就缩字号；
+       3) 缩到 8.5px 仍放不下 → 两行「51.8% / T1」；
+       4) 再不行缩到 7px 并去掉 % 兜底。 */
+  const benchBox = document.getElementById('bench');
+  const bcv = document.createElement('canvas');
+  const bctx = bcv.getContext('2d');
+  let benchSig = '';
+
+  function btextW(s, fs) {
+    bctx.font = `800 ${fs}px "Bahnschrift","DIN Condensed","Microsoft YaHei UI",sans-serif`;
+    return bctx.measureText(s).width;
+  }
+  function bcls(wr) {
+    const p = wr * 100;
+    return p >= 54 ? 'hi' : p >= 51 ? 'good' : p >= 49 ? 'mid' : 'low';
+  }
+  function blayout(card, maxH) {
+    const w = Math.max(8, Math.round(card.w - 2));
+    if (w < 8 || maxH < 9) return null;
+    const pct = (card.wr * 100).toFixed(1) + '%';
+    const tier = card.tier ? String(card.tier) : '';
+    const pad = w >= 40 ? 6 : 3;
+    const fsMax1 = Math.min(20, maxH * 0.62);
+    for (let fs = fsMax1; fs >= 8.5; fs -= 0.5) {
+      const need = tier
+        ? btextW(pct, fs) + btextW(tier, fs * 0.8) + 6 + pad + 5
+        : btextW(pct, fs) + pad;
+      if (need <= w - 1) {
+        return { w, hgt: Math.min(Math.round(maxH), Math.round(fs * 1.45) + 5), fs, tierFs: fs * 0.8, two: false };
+      }
+    }
+    const fsMax2 = Math.min(13, maxH / 2.2);
+    for (let fs = fsMax2; fs >= 7; fs -= 0.5) {
+      const okMain = btextW(pct, fs) + 2 <= w;
+      const okTier = !tier || btextW(tier, fs * 0.82) + 2 <= w;
+      if (okMain && okTier) {
+        return { w, hgt: Math.min(Math.round(maxH), Math.round(fs * 2.2) + 3), fs, tierFs: fs * 0.82, two: true };
+      }
+    }
+    return { w, hgt: Math.min(Math.round(maxH), 18), fs: 7, tierFs: 7 * 0.82, two: true, dropPct: true };
+  }
+
+  function renderBench(p) {
+    const cards = (p && p.cards) || [];
+    if (!cards.length) { clearBench(); return; }
+    const below = Number(p.below || 0);
+    const bandH = Number(p.bandH || 0);
+    const sig = JSON.stringify([cards.map((c) => [c.x, c.w, c.h, Math.round(c.wr * 1000), c.tier]), below]);
+    if (sig === benchSig && benchBox.style.display === 'block') return;
+    benchSig = sig;
+    // 与推荐浮层 / 队友标签互斥：同一时刻窗口只有一种用途
+    wrap.style.display = 'none';
+    heroes.style.display = 'none';
+    benchBox.innerHTML = cards
+      .map((c) => {
+        const maxH = below > 0 ? below - 2 : Math.min(34, Math.round(c.h * 0.46));
+        const L = blayout(c, maxH);
+        if (!L) return '';
+        const pct = L.dropPct ? (c.wr * 100).toFixed(0) : (c.wr * 100).toFixed(1) + '%';
+        const pctHtml = L.dropPct ? pct : pct.replace('%', '<em>%</em>');
+        const tier = c.tier ? `<i style="font-size:${L.tierFs.toFixed(1)}px">${esc(c.tier)}</i>` : '';
+        const top = below > 0 ? bandH + 2 : Math.round(c.h - L.hgt);
+        const style =
+          `left:${Math.round(c.x + 1)}px;top:${Math.round(top)}px;` +
+          `width:${L.w}px;height:${L.hgt}px;font-size:${L.fs.toFixed(1)}px`;
+        return `<div class="tag ${bcls(c.wr)}${L.two ? ' two' : ''}" style="${style}">` +
+          `<b>${pctHtml}</b>${tier}</div>`;
+      })
+      .join('');
+    benchBox.style.display = 'block';
+    dbg(`bench render n=${cards.length} below=${below}`);
+  }
+
+  function clearBench() {
+    benchSig = '';
+    benchBox.style.display = 'none';
+    benchBox.innerHTML = '';
+  }
+
+  if (T && T.event) {
+    T.event.listen('bench-labels', (ev) => {
+      const p = typeof ev.payload === 'string' ? JSON.parse(ev.payload) : ev.payload;
+      renderBench(p);
+    });
+    T.event.listen('bench-clear', () => clearBench());
+  }
+
   if (T && T.event) {
     T.event.listen('recommendations', (ev) => {
       const p = typeof ev.payload === 'string' ? JSON.parse(ev.payload) : ev.payload;
       render(p);
     });
-    T.event.listen('overlay-clear', () => { wrap.style.display = 'none'; lastSig = ''; lastGear = ''; gear.innerHTML = ''; clearHeroes(); });
+    T.event.listen('overlay-clear', () => { wrap.style.display = 'none'; lastSig = ''; lastGear = ''; gear.innerHTML = ''; clearHeroes(); clearBench(); });
     T.event.listen('hero-picks', (ev) => {
       const p = typeof ev.payload === 'string' ? JSON.parse(ev.payload) : ev.payload;
       renderHeroes(p);

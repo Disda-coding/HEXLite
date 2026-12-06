@@ -6,8 +6,7 @@
     "main",
     "overlay",
     "gear",
-    "picker",
-    "bench"
+    "picker"
   ],
   "permissions": [
     "core:default",

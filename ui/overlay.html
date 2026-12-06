@@ -235,6 +235,35 @@
   }
   .hz b.low{color:#e07a5f;}
   .hz i{font-style:normal;font-size:calc(9px * var(--hz-scale, 1));line-height:1;padding:1px 3px;border:1px solid rgba(240,193,75,.45);color:rgba(240,193,75,.9);}
+
+  /* ---- 替补席卡下标注层 ----------------------------------------------
+     为什么画在 overlay 而不是单开一个窗口：单开的透明小窗在 WebView2 里
+     实测「show() 返回成功、DOM 也渲染了，屏幕上却一片空」（窗口 WS_VISIBLE
+     反复被清掉、PrintWindow 全 0 像素）。overlay 是战斗浮层一直在用的窗口，
+     显示/绘制都已验证可靠，标注就搭它。
+     窗口由 Rust 摆成「整排候选卡 + 卡下余量」，这里按 CSS px 绝对定位。 */
+  #bench{display:none;position:absolute;inset:0;z-index:9}
+  #bench .tag{
+    position:absolute;display:flex;align-items:center;justify-content:center;gap:3px;
+    background:rgba(6,9,13,.86);
+    box-shadow:0 2px 8px rgba(0,0,0,.7), inset 0 0 0 1px rgba(255,255,255,.10);
+    border-radius:3px;white-space:nowrap;
+    /* 不放 opacity 入场动画：窗口被判定为遮挡时 Chromium 不推进动画，
+       fill-mode:both 会把标签永远冻在 0%（DOM 有、屏幕没有） */
+  }
+  #bench .tag b{font-family:"Bahnschrift","DIN Condensed","Microsoft YaHei UI",sans-serif;font-weight:800;letter-spacing:0;line-height:1}
+  #bench .tag b em{font-style:normal;font-size:.84em;opacity:.82;margin-left:.02em}
+  #bench .tag i{font-style:normal;font-weight:800;line-height:1;
+    display:inline-flex;align-items:center;justify-content:center;
+    padding:1px 3px;border-radius:2px;
+    background:rgba(255,255,255,.10);color:#d8caa8}
+  #bench .tag.two{flex-direction:column;gap:0;line-height:1.06;padding:1px 0}
+  #bench .tag.two i{padding:0 2px;font-size:inherit;background:transparent;color:#cfc3a6}
+  #bench .tag.hi b{color:#ff9c78}
+  #bench .tag.good b{color:#e8d5a9}
+  #bench .tag.mid b{color:#bdb4a0}
+  #bench .tag.low b{color:#808d84}
+  #bench .tag.hi{box-shadow:0 2px 8px rgba(0,0,0,.7), inset 0 0 0 1px rgba(255,138,99,.55)}
 </style>
 </head>
 <body>
@@ -245,6 +274,7 @@
     <div id="src">ResG · Hexdata</div>
   </div>
   <div id="heroes"></div>
+  <div id="bench"></div>
   <script src="overlay.js"></script>
 </body>
 </html>
