@@ -609,7 +609,27 @@ fn dump_offer_failure(crops: &[Crop], raws: &[(String, f64)]) {
             }
         }
     }
+    prune_dumps(&dir, 8);
     log::info!("三选一判定失败，裁剪图/整屏/OCR 已存 {}", dir.display());
+}
+
+/// 只保留最近 `keep` 份带时间戳的现场目录。
+/// 单次运行已经有 24 份上限，但跨运行会一直累积（实测攒到 503 份 / 2.2GB），
+/// 这里再按目录数量兜一层，长期挂机也不会把磁盘吃满。
+fn prune_dumps(dir: &std::path::Path, keep: usize) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut stamps: Vec<u64> = rd
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+        .filter_map(|e| e.file_name().to_string_lossy().parse::<u64>().ok())
+        .collect();
+    if stamps.len() <= keep {
+        return;
+    }
+    stamps.sort_unstable();
+    for s in &stamps[..stamps.len() - keep] {
+        let _ = std::fs::remove_dir_all(dir.join(s.to_string()));
+    }
 }
 
 /// 是否像"三选一"界面：三块区域里至少两块含一定比例的亮金色文字。
@@ -777,8 +797,14 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
         // 于是**第一个**海克斯反而比后面的刷新慢一档（本机 250ms vs 150ms）。
         // 改成只要确实在大乱斗对局里就按 150ms 轮询：闸门把非选卡的一轮压到 ~7ms，
         // 战斗期多跑几次的代价很小，而首个海克斯能早 100ms 被发现。
-        let interval_ms = if in_offer_window || aram {
+        // 低配机模式：战斗期把轮询从 150ms 放宽到 300ms（常态开销再降一半）。
+        // 刚见过卡位的 4 秒内仍走 150ms —— 那一刻正是「刷新后要尽快出推荐」的窗口，
+        // 不能为了省 CPU 把响应拖慢。
+        let calm_ms = if s.low_power_mode { 300 } else { 150 };
+        let interval_ms = if in_offer_window {
             150
+        } else if aram {
+            calm_ms
         } else {
             s.poll_interval_ms.clamp(150, 2000)
         };
@@ -1013,7 +1039,7 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         // 仍要存整屏，才能看到卡牌实际位于哪里（不能只依赖写死坐标）。
         let meaningful = crops.iter().any(|c| c.std > 8.0 && c.gold > 0.0005);
         let in_champ_select = crate::picker::snapshot().phase == "ChampSelect";
-        if n == 1 && s.dump_offer_crops && (meaningful || in_champ_select) {
+        if n == 1 && s.dev_mode && s.dump_offer_crops && (meaningful || in_champ_select) {
             dump_offer_failure(&crops, &[]);
         }
         // 英雄列表补位只对客户端（选人界面）有意义：HERO_RECTS 是按 1280×720 的
@@ -1418,7 +1444,7 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         if weak == 6 {
             // HexBox 状态机：retained:visible_augment_frame_ocr_empty —— 画面还在但 OCR 读不出，
             // 属于识别抖动，不该清掉已经确认的推荐。只有「确认卡牌消失」才允许收窗。
-            if s.dump_offer_crops {
+            if s.dev_mode && s.dump_offer_crops {
                 drop(e);
                 dump_offer_failure(&crops, &raws);
                 e = state.engine.lock().unwrap();

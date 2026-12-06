@@ -645,6 +645,10 @@
     $('inLcu').checked = !!s.lcu_enabled;
     $('inDetector').checked = s.use_detector !== false;
     if ($('inDumpOffer')) $('inDumpOffer').checked = s.dump_offer_crops !== false;
+    if ($('inDevMode')) $('inDevMode').checked = !!s.dev_mode;
+    if ($('inLowPower')) $('inLowPower').checked = !!s.low_power_mode;
+    // 失败留证要开发者模式才真正落盘，关着时把开关置灰，免得白勾
+    if ($('inDumpOffer')) $('inDumpOffer').disabled = !s.dev_mode;
     $('inOffset').value = s.overlay_offset_y;
     $('inScale').value = s.overlay_scale;
     if ($('inGearAlpha')) $('inGearAlpha').value = s.gear_alpha == null ? 0.55 : s.gear_alpha;
@@ -1372,6 +1376,8 @@
         lcu_enabled: $('inLcu').checked,
         use_detector: $('inDetector').checked,
         dump_offer_crops: $('inDumpOffer') ? $('inDumpOffer').checked : true,
+        dev_mode: $('inDevMode') ? $('inDevMode').checked : false,
+        low_power_mode: $('inLowPower') ? $('inLowPower').checked : false,
         overlay_offset_y: Number($('inOffset').value || 24),
         overlay_scale: Number($('inScale').value || 1),
         gear_alpha: $('inGearAlpha') ? Number($('inGearAlpha').value || 0.55) : 0.55,
@@ -1385,6 +1391,10 @@
     knobs.addEventListener('change', (e) => {
       // 透明度是滑动/连续输入，走自己的防抖通道，这里跳过避免重复提交
       if (e.target && e.target.id === 'inGearAlpha') return;
+      // 失败留证依赖开发者模式：当场置灰/放开，不用等下次刷新状态
+      if (e.target && e.target.id === 'inDevMode' && $('inDumpOffer')) {
+        $('inDumpOffer').disabled = !e.target.checked;
+      }
       saveAllSettings();
     });
   }

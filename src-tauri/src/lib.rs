@@ -2,6 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 pub mod capture;
+pub mod bench;
 pub mod capture_probe;
 pub mod aliases;
 pub mod catalog;
@@ -152,6 +153,7 @@ pub fn run() -> Result<()> {
             pipeline::prewarm_overlay(app.handle());
             pipeline::create_gear(app.handle())?;
             picker::create_picker(app.handle())?;
+            picker::create_bench(app.handle())?;
 
             // ---- 系统托盘：点窗口 X 只是收进托盘，真正退出走托盘右键「退出」----
             let tray_show = tauri::menu::MenuItemBuilder::with_id("tray-show", "打开控制台").build(app)?;
@@ -381,7 +383,7 @@ fn show_main_window(app: &tauri::AppHandle) {
 /// 真正退出：停识别、收起所有浮窗，再结束进程。
 /// 只有托盘右键「退出 HexLite」走到这里；窗口 X 是收进托盘，不会退出。
 fn quit_app(app: &tauri::AppHandle) {
-    for label in ["main", "overlay", "gear", "picker"] {
+    for label in ["main", "overlay", "gear", "picker", "bench"] {
         if let Some(w) = app.get_webview_window(label) {
             let _ = w.hide();
         }
@@ -578,6 +580,18 @@ fn update_settings(app: tauri::AppHandle, state: tauri::State<'_, Shared>, patch
         }
         if let Some(v) = patch.get("debug_dir").and_then(|v| v.as_str()) {
             s.debug_dir = if v.is_empty() { None } else { Some(std::path::PathBuf::from(v)) };
+        }
+        if let Some(v) = patch.get("dev_mode").and_then(|v| v.as_bool()) {
+            s.dev_mode = v;
+        }
+        if let Some(v) = patch.get("low_power_mode").and_then(|v| v.as_bool()) {
+            s.low_power_mode = v;
+        }
+        if let Some(v) = patch.get("dump_offer_crops").and_then(|v| v.as_bool()) {
+            s.dump_offer_crops = v;
+        }
+        if let Some(v) = patch.get("use_detector").and_then(|v| v.as_bool()) {
+            s.use_detector = v;
         }
         if let Err(e) = s.save() {
             return Err(format!("保存设置失败: {}", e));
@@ -1134,8 +1148,37 @@ fn debug_capture(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
 
 // ---------------- 日志 ----------------
 
+/// 单个日志文件的滚动阈值：到 5MB 就换成 hexlite.log.1，避免长期挂机把它写成几十 MB。
+const LOG_MAX_BYTES: u64 = 5 * 1024 * 1024;
+/// 历史日志保留份数（.1、.2）；更旧的在滚动时直接删掉。
+const LOG_KEEP: usize = 2;
+
+struct LogSink {
+    file: Option<std::fs::File>,
+    written: u64,
+}
+
 struct FileLogger {
-    file: Mutex<std::fs::File>,
+    path: std::path::PathBuf,
+    sink: Mutex<LogSink>,
+}
+
+fn open_log(path: &std::path::Path) -> Option<LogSink> {
+    let f = std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?;
+    let written = f.metadata().map(|m| m.len()).unwrap_or(0);
+    Some(LogSink { file: Some(f), written })
+}
+
+/// hexlite.log → .1 → .2，超出保留份数的最旧一份删掉。
+fn rotate_log(path: &std::path::Path) {
+    let name = path.file_name().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "hexlite.log".into());
+    let dir = path.parent().map(|p| p.to_path_buf()).unwrap_or_default();
+    let at = |i: usize| dir.join(format!("{}.{}", name, i));
+    let _ = std::fs::remove_file(at(LOG_KEEP));
+    for i in (1..LOG_KEEP).rev() {
+        let _ = std::fs::rename(at(i), at(i + 1));
+    }
+    let _ = std::fs::rename(path, at(1));
 }
 
 impl log::Log for FileLogger {
@@ -1144,9 +1187,27 @@ impl log::Log for FileLogger {
     }
     fn log(&self, record: &log::Record) {
         use std::io::Write;
-        if let Ok(mut f) = self.file.lock() {
+        if let Ok(mut guard) = self.sink.lock() {
+            // 先落到 &mut LogSink 上：直接用 guard.file / guard.written 会让每次
+            // 自动解引用都借一次 MutexGuard，编译器就以为借了两次。
+            let sink: &mut LogSink = &mut guard;
             let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
-            let _ = writeln!(f, "[{}] {} {}", secs, record.level(), record.args());
+            let line = format!("[{}] {} {}\n", secs, record.level(), record.args());
+            let Some(f) = sink.file.as_mut() else { return };
+            if f.write_all(line.as_bytes()).is_err() {
+                return;
+            }
+            sink.written += line.len() as u64;
+            if sink.written < LOG_MAX_BYTES {
+                return;
+            }
+            // 到阈值：先关掉句柄再改名（Windows 下打开着的文件改不了名），滚完重开。
+            let _ = f.flush();
+            sink.file = None;
+            rotate_log(&self.path);
+            if let Some(fresh) = open_log(&self.path) {
+                *sink = fresh;
+            }
         }
     }
     fn flush(&self) {}
@@ -1154,8 +1215,12 @@ impl log::Log for FileLogger {
 
 fn init_logger() {
     let path = config::app_dir().map(|d| d.join("hexlite.log")).unwrap_or_else(|_| std::path::PathBuf::from("hexlite.log"));
-    if let Ok(f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
-        let _ = log::set_boxed_logger(Box::new(FileLogger { file: Mutex::new(f) }));
+    // 启动时先按大小滚一次：上次进程被强杀时可能已经超过阈值了。
+    if std::fs::metadata(&path).map(|m| m.len() >= LOG_MAX_BYTES).unwrap_or(false) {
+        rotate_log(&path);
+    }
+    if let Some(sink) = open_log(&path) {
+        let _ = log::set_boxed_logger(Box::new(FileLogger { path, sink: Mutex::new(sink) }));
         log::set_max_level(log::LevelFilter::Info);
     }
 }

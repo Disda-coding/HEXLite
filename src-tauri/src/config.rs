@@ -50,8 +50,15 @@ pub struct Settings {
     /// 老配置里 capture_backend 的默认值是 auto（GDI 为主）。这个标记只用于
     /// 把那次「旧默认」一次性迁到新的 WGC 默认，用户自己选过的值不会被反复覆盖。
     pub capture_backend_v2: bool,
-    /// 三选一判定失败时，把三张裁剪图和整屏存到 debug 目录（排障用）
+    /// 三选一判定失败时，把三张裁剪图和整屏存到 debug 目录（排障用）。
+    /// 只有同时开了 [`dev_mode`](Self::dev_mode) 才真正落盘。
     pub dump_offer_crops: bool,
+    /// 开发者模式：开启后才写调试图（失败现场、整屏截屏）。
+    /// 默认关闭，避免一局一局地把磁盘堆成 GB 级。
+    pub dev_mode: bool,
+    /// 低配机模式：战斗期轮询从 150ms 放宽到 300ms，省一半 CPU；
+    /// 刚见过卡位的 4 秒内仍按 150ms 全速，不影响刷新后的响应速度。
+    pub low_power_mode: bool,
     /// 更新清单地址（默认指向 GitHub Release 的 latest.json，留空即用默认）
     pub update_url: String,
     /// 启动时悄悄查一次更新
@@ -88,10 +95,12 @@ impl Default for Settings {
             gear_pos_y: 0,
             gear_alpha: 0.55,
             debug_dir: None,
+            dump_offer_crops: true,
+            dev_mode: false,
+            low_power_mode: false,
             use_detector: true,
             capture_backend: "wgc".into(),
             capture_backend_v2: true,
-            dump_offer_crops: true,
             update_url: crate::update::MANIFEST_URL_DEFAULT.to_string(),
             update_auto_check: true,
         }

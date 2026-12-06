@@ -11,7 +11,7 @@ use serde::Serialize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 
 /// 预览期间暂停自动轮询，否则「不在选人阶段」会立刻把窗口藏起来
 static PREVIEW_UNTIL: AtomicU64 = AtomicU64::new(0);
@@ -312,7 +312,58 @@ pub fn tick(app: &tauri::AppHandle) {
         format!("我方 [{}] 替补 [{}]", ally.join(", "), bench.join(", "))
     };
     log_change(&sig, &format!("浮层显示 · {}", detail), false);
-    show_and_place(app);
+
+    // 侧边到底放不放得下：放得下就照旧出侧边浮窗；放不下（客户端占满屏幕，叠加）
+    // 就收起侧边浮窗，改在替补席每张卡上标「胜率 + T 级」—— 用户要的就是这个降级。
+    let side_ok = app
+        .get_webview_window("picker")
+        .map(|w| side_room(&w) >= PICKER_W_MINI + 4.0)
+        .unwrap_or(false);
+    if side_ok || cs.bench.is_empty() {
+        hide_bench(app);
+        show_and_place(app);
+        return;
+    }
+    hide(app);
+    let Some((cx, cy, cw, ch)) = crate::capture::client_rect() else { return };
+    // 替补席位识别要截一次图（客户区底部 40%）：人数和客户区没变就直接复用上次结果，
+    // 别每 700ms 白截一张
+    let sig = format!(
+        "{}|{}|{}|{}|{}",
+        cx, cy, cw, ch,
+        cs.bench.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
+    );
+    let cached = {
+        let g = bench_cache().lock().unwrap();
+        g.as_ref().filter(|c| c.0 == sig).map(|c| (c.1.clone(), c.2))
+    };
+    let hit = match cached {
+        Some(v) => Some(v),
+        None => crate::bench::locate(cx, cy, cw, ch, cs.bench.len()).map(|(cards, band)| {
+            if let Ok(mut g) = bench_cache().lock() {
+                *g = Some((sig.clone(), cards.clone(), band));
+            }
+            (cards, band)
+        }),
+    };
+    match hit {
+        Some((cards, band)) => {
+            // 卡片下方到客户区底部还有多少空间：够就放卡下面，不够才压在卡片下沿
+            let space_below = (cy + ch) - (band.1 + band.3);
+            show_bench(app, &cards, band, &cs.bench, &cat, space_below)
+        }
+        None => {
+            // 识别不到替补席（界面还没画好/换了布局）：退回侧边浮窗，别让用户什么都看不到
+            log_change("bench-miss", "替补席识别失败，退回侧边浮窗", false);
+            show_and_place(app);
+        }
+    }
+}
+
+/// 替补席定位缓存：(签名, 卡矩形, 整排带)
+fn bench_cache() -> &'static Mutex<Option<(String, Vec<crate::bench::Card>, (i32, i32, i32, i32))>> {
+    static C: OnceLock<Mutex<Option<(String, Vec<crate::bench::Card>, (i32, i32, i32, i32))>>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(None))
 }
 
 fn set_error(app: &tauri::AppHandle, msg: &str) {
@@ -333,6 +384,88 @@ fn hide(app: &tauri::AppHandle) {
             let _ = w.hide();
         }
     }
+    hide_bench(app);
+}
+
+/// 替补席标注窗：只在「侧边放不下」时出现，收起时随时可调
+fn hide_bench(app: &tauri::AppHandle) {
+    if let Some(w) = app.get_webview_window("bench") {
+        if w.is_visible().unwrap_or(false) {
+            let _ = w.hide();
+        }
+    }
+}
+
+/// 在替补席每张卡上标「胜率 + T 级」。
+/// 卡片位置来自 bench::locate() 的运行时识别（不写死坐标），坐标换算成 CSS px 后
+/// 交给前端绝对定位；窗口就是整排的带，尺寸随卡片走。
+fn show_bench(
+    app: &tauri::AppHandle,
+    cards: &[crate::bench::Card],
+    band: (i32, i32, i32, i32),
+    ids: &[u64],
+    cat: &Catalog,
+    space_below: i32,
+) {
+    let Some(win) = app.get_webview_window("bench") else { return };
+    let dpr = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
+    let (bx, by, bw, bh) = band;
+    // 卡下方还有空位就把标注放到卡下面（不挡头像）；下面贴到屏幕边才压在卡片下沿
+    let below_px = if space_below >= 14 { (space_below - 1).min(26) } else { 0 };
+    let extra_css = (below_px as f64 / dpr).round();
+    let items: Vec<serde_json::Value> = cards
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let (wr, tier) = ids
+                .get(i)
+                .and_then(|id| cat.champ_by_id.get(id))
+                .map(|&idx| {
+                    let ch = &cat.champions[idx];
+                    (ch.wr, ch.tier.clone().unwrap_or_default())
+                })
+                .unwrap_or((0.0, String::new()));
+            serde_json::json!({
+                "x": (c.x as f64 / dpr).round(),
+                "y": (c.y as f64 / dpr).round(),
+                "w": (c.w as f64 / dpr).round(),
+                "h": (c.h as f64 / dpr).round(),
+                "wr": wr,
+                "tier": tier,
+            })
+        })
+        .collect();
+    let _ = win.set_size(tauri::PhysicalSize::new(bw as u32, (bh + below_px) as u32));
+    let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
+    let _ = win.set_always_on_top(true);
+    let _ = win.set_ignore_cursor_events(true);
+    let _ = app.emit_to(
+        "bench",
+        "bench-labels",
+        serde_json::json!({ "cards": items, "below": extra_css, "bandH": (bh as f64 / dpr).round() }),
+    );
+    if !win.is_visible().unwrap_or(false) {
+        let _ = win.show();
+    }
+}
+
+/// 替补席标注窗：透明、置顶、不拦鼠标（和其它浮窗一致）
+pub fn create_bench(app: &tauri::AppHandle) -> tauri::Result<()> {
+    use tauri::{WebviewUrl, WebviewWindowBuilder};
+    let win = WebviewWindowBuilder::new(app, "bench", WebviewUrl::App("bench.html".into()))
+        .title("HexLite Bench")
+        .inner_size(600.0, 90.0)
+        .decorations(false)
+        .transparent(true)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .resizable(false)
+        .focusable(false)
+        .visible(false)
+        .shadow(false)
+        .build()?;
+    win.set_ignore_cursor_events(true)?;
+    Ok(())
 }
 
 /// 贴客户端窗口右侧（右边放不下就退回左侧），竖直居上。
