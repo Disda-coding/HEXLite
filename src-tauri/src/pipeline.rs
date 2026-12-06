@@ -199,6 +199,16 @@ const GEAR_W_CSS: f64 = 237.0;
 /// 出装窗初始高度（CSS px）。真正的值由页面实测后经 gear_fit 回报——
 /// 名字一行时约 121，两行时 132；这里取较大的那个，先渲染不会切字，随后自动收紧。
 const GEAR_H_CSS: f64 = 132.0;
+/// 用户反馈出装窗仍偏大：整体再缩 25%（窗口尺寸和 CSS 内容同比例）。
+/// 只作用于 gear 窗，不动 overlay 推荐卡和选人浮窗。
+const GEAR_SIZE_FACTOR: f64 = 0.75;
+
+/// gear 窗实际缩放 = 游戏 UI 分辨率基准 × 0.75。
+/// 下限要从 0.5 放宽到 0.35：最低档 game_scale=0.6，乘 0.75 后是 0.45，
+/// 沿用旧的 clamp(0.5) 会把低分辨率下的缩小量吃掉。
+fn gear_scale(game_scale: f64) -> f64 {
+    (game_scale.clamp(0.5, 2.5) * GEAR_SIZE_FACTOR).clamp(0.35, 2.5)
+}
 
 /// 右上角出装窗：独立小窗，贴游戏客户区右上角，和对齐三卡的叠加层互不影响
 pub fn create_gear(app: &tauri::AppHandle) -> tauri::Result<()> {
@@ -248,12 +258,15 @@ fn hide_gear(app: &tauri::AppHandle) {
 /// 窗口恢复鼠标穿透，不会挡住游戏里的点击。
 fn show_gear_at(app: &tauri::AppHandle, ox: i32, oy: i32, game_w: i32, game_scale: f64) -> tauri::Result<()> {
     let Some(win) = gear_win(app) else { return Ok(()) };
-    // 尺寸跟着游戏 UI 一起缩放，但位置公式不变（右边缘仍贴 game_w - 6*scale）。
+    // 尺寸跟着游戏 UI 一起缩放，但位置锚点不变（右边缘仍贴 game_w - 6*game_scale）。
     // 历史坑：以前只在窗口上乘 game_scale、CSS 内容不跟着放大，右侧就空出一条深色，
     // 于是改成了死尺寸 237px —— 结果 2K/4K 下装备窗比游戏界面小一圈。
     // 现在窗口乘 s，同时通知前端把内容 zoom 同一个 s（见 gear.js gear-scale），
     // 两边同比例，不会再有空白。
-    let s = game_scale.clamp(0.5, 2.5);
+    let game_s = game_scale.clamp(0.5, 2.5);
+    // 窗口和内容一起缩 25%；位置锚点仍按原 game_scale 算，缩小时贴右上角不动，
+    // 只把窗口本身收窄/变矮，不会让面板跟着往左上漂移。
+    let s = gear_scale(game_scale);
     let dpr = win.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
     let w = (GEAR_W_CSS * s * dpr).round() as u32;
     // 高度取页面实测上报值（gear_fit 上报的是未缩放的 CSS 高度），再乘同一个 s
@@ -290,13 +303,13 @@ fn show_gear_at(app: &tauri::AppHandle, ox: i32, oy: i32, game_w: i32, game_scal
         (px, py)
     } else {
         (
-            ox + game_w - w as i32 - (6.0 * s).round() as i32 + off_x,
-            oy + (60.0 * s).round() as i32 + off_y,
+            ox + game_w - w as i32 - (6.0 * game_s).round() as i32 + off_x,
+            oy + (60.0 * game_s).round() as i32 + off_y,
         )
     };
     // 必须完整落在游戏客户区里：换分辨率后旧的 pin 坐标（或极端偏移）会落到游戏窗口外，
     // 那部分区域被别的窗口盖住、也看不见。按 16:9 估游戏高度（game_client_rect 只给了宽）。
-    let gh = (1080.0 * s).round() as i32;
+    let gh = (1080.0 * game_s).round() as i32;
     let max_x = (ox + game_w - w as i32).max(ox);
     let max_y = (oy + gh - h as i32).max(oy);
     let x = x.clamp(ox, max_x);
@@ -2726,6 +2739,19 @@ mod tests {
         assert_eq!(resolution_scale(0), 1.0);
         assert_eq!(resolution_scale(-1), 1.0);
         assert_eq!(offer_crop_size(0), (400, 88));
+    }
+
+    #[test]
+    fn gear_scale_shrinks_every_resolution_by_25_percent() {
+        // 各档都严格等于原基准 ×0.75；最低档 0.6 不会被旧下限 0.5 截断。
+        for gs in [0.6_f64, 0.625, 1.0, 1.5, 2.5] {
+            let base = gs.clamp(0.5, 2.5);
+            assert!((gear_scale(gs) - base * 0.75).abs() < 1e-9, "gs={gs}");
+        }
+        assert_eq!(gear_scale(1.0), 0.75);
+        assert_eq!(gear_scale(1.5), 1.125);
+        // 1080p 下窗口宽 237×0.75 = 177.75 CSS px
+        assert!((GEAR_W_CSS * gear_scale(1.0) - 177.75).abs() < 1e-9);
     }
 
     #[test]

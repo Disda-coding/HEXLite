@@ -10,7 +10,7 @@
     --mustard:#bd8a15;
     --up:#ff6b4a;
     --down:#57c06a;
-    /* 内容缩放系数，由 Rust 的 gear-scale 事件写入（= game_scale） */
+    /* 内容缩放系数，由 Rust 的 gear-scale 事件写入（= game_scale × 0.75） */
     --gs:1;
   }
   *{box-sizing:border-box;}
@@ -21,7 +21,7 @@
   }
   #box{
     display:block;
-    /* 内容缩放：Rust 按 game_scale 放大窗口，这里用 zoom 把内容同比例放大。
+    /* 内容缩放：Rust 把窗口按 game_scale×0.75 定尺寸，这里用 zoom 把内容同比例缩放。
        zoom 元素里的 100% 已经是「缩放后的包含块」，宽度直接 100% 即可。
        高度必须是 auto 而不是 100%：窗口高度由 gear_fit 上报内容高度决定，
        只要有几 px 余量，height:100% 就会让深色底和右侧金色竖线一直铺到窗口

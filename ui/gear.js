@@ -23,12 +23,13 @@
   }
 
   let lastSig = '';
-  // 内容缩放系数：Rust 按 game_scale 放大窗口，这里用同一个值 zoom 内容。
-  // 上报高度时要除以它 —— getBoundingClientRect 在 zoom 下返回的是放大后的值，
-  // Rust 侧会再乘一次 scale，不除就会越量越高。
+  // 内容缩放系数：Rust 下发的已是 game_scale × 0.75（出装窗整体缩 25%），
+  // 这里用同一个值 zoom 内容，窗口尺寸和内容才会完全贴合。
+  // 低分辨率下 0.6×0.75=0.45，所以下限放宽到 0.35，别被旧 clamp(0.5) 截断。
+  // 上报高度时用 scrollHeight（未缩放的 CSS px），不要再除 scale。
   let gs = 1;
   function applyScale(v) {
-    const s = Math.min(2.5, Math.max(0.5, Number(v) || 1));
+    const s = Math.min(2.5, Math.max(0.35, Number(v) || 1));
     if (Math.abs(s - gs) < 0.001) return;
     gs = s;
     document.documentElement.style.setProperty('--gs', String(s));
