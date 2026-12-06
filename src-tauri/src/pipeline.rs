@@ -67,6 +67,9 @@ pub struct Engine {
     /// 上一次真正跑过整窗检测器的时间。闸门只是省开销，不能决定「永远不看」，
     /// 所以每隔几秒必须放行一次全量检测作为安全网。
     pub last_detector_at: Option<Instant>,
+    /// 上一次条带闸门的结论（仅在**没有检测器模型**、只能走固定坐标兜底时使用）：
+    /// 闸门结果要缓存 300ms，否则每 150ms 抓一次条带也是白烧。
+    pub last_gate_open: bool,
     /// 左上角出装窗：上一次的几何与内容签名、上次同步时间
     pub gear_geom: Option<(i32, i32, u32, u32)>,
     /// 出装窗高度（CSS px）：由页面实测内容上报，字体/DPI 不同也不会切字
@@ -127,6 +130,7 @@ impl Default for Engine {
             offer_latency_logged: false,
             gate_geom: None,
             last_detector_at: None,
+            last_gate_open: true,
             gear_geom: None,
             gear_h_css: GEAR_H_CSS,
             gear_scale: 0.0,
@@ -946,6 +950,69 @@ fn offer_hint_gate(state: &Shared, force_fresh: bool) -> bool {
     seen
 }
 
+/// 「底部『隐藏海克斯』还在吗」+ 收窗判定。
+///
+/// 截图/OCR 刻意在锁外做（BitBlt 在游戏切画面时会卡住，持有 engine 锁会让整机假死），
+/// 锁内只改两个计数器。`bump_miss` = 这一轮要不要把「无卡位」计数 +1：
+/// 像素像三选一但一张都没确认出来的那些轮次也必须 +1，否则战斗画面的假阳性
+/// 会让「连续 8 轮无卡位」永远凑不齐。
+fn close_check(state: &Shared, force_fresh: bool, bump_miss: bool) -> (bool, bool) {
+    let need = {
+        let e = state.engine.lock().unwrap();
+        e.overlay_visible || e.in_round
+    };
+    let hint = need && offer_hint_gate(state, force_fresh);
+    let mut e = state.engine.lock().unwrap();
+    if bump_miss {
+        e.miss_count = e.miss_count.saturating_add(1);
+    }
+    e.hide_hint_misses = if hint { 0 } else { e.hide_hint_misses.saturating_add(1) };
+    let done = e.miss_count >= 8 && e.hide_hint_misses >= 8;
+    (hint, done)
+}
+
+/// 一轮海克斯结束（卡位消失 / 底部提示也消失 / 已离开对局）：清状态并收窗。
+///
+/// 收窗必须 `overlay-clear` + `hide` 两步：只 hide 窗口的话 WebView2 里 DOM 还留着
+/// 上一轮的卡片，下次 show 时签名没变就不重绘，用户看到的就是「选完了还挂着」。
+/// 日志只在**真的收窗**时打一条 —— 之前每轮都打，241 秒刷了 244 行。
+fn finish_round(app: &tauri::AppHandle, state: &Shared, picked: bool) {
+    let (was_hero, overlay_visible, miss, hint_miss) = {
+        let mut e = state.engine.lock().unwrap();
+        let was_hero = e.hero_mode;
+        if e.in_round {
+            e.in_round = false;
+            e.last_triple = None;
+            e.status = "等待三选一界面…".into();
+        }
+        e.last_sig = None;
+        e.last_payload = None;
+        e.hero_sig = None;
+        e.hero_rows.clear();
+        e.hero_mode = false;
+        e.same_sig = 0;
+        // 这轮三选一结束：累计证据清零，下一轮从零开始确认
+        e.tracker.reset();
+        e.last_conf = vec![0.0; e.last_conf.len().max(4)];
+        e.payload_conf = 0.0;
+        e.confirmed_slots = 0;
+        (was_hero, e.overlay_visible, e.miss_count, e.hide_hint_misses)
+    };
+    if was_hero {
+        let _ = app.emit_to("overlay", "hero-clear", ());
+    }
+    if overlay_visible {
+        if picked {
+            log::info!("本轮海克斯已选完，收窗：连续 {} 轮无卡位 + 提示消失 {} 轮", miss, hint_miss);
+        }
+        // 游戏阶段的收窗不能被选人标注的残留状态挡住：LCU 阶段切换有延迟，
+        // LAST_BENCH 没清时 bench_visible 会一直是 true → 卡片留在屏幕上。
+        crate::picker::clear_stale_bench(app);
+        let _ = app.emit_to("overlay", "overlay-clear", ());
+        let _ = hide(app);
+    }
+}
+
 /// 选人浮层已在后台轮询 LCU；借它的结果判断当前是否真的在大乱斗对局里。
 ///
 /// 模式名不能只认「大乱斗」：实机 LCU 的 gameflow 里 mode 字段是内部名 `KIWI`
@@ -1012,6 +1079,38 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
                 Err(err) => log::warn!("检测器定位失败，回退固定坐标: {:#}", err),
             }
         } else {
+            gated_out = true;
+        }
+    } else if !custom {
+        // 没有检测器模型（own-card-detector.onnx 没了 / 检测器被关）时，固定坐标兜底
+        // **同样必须先过条带闸门**。否则战斗画面每 150ms 截 3 块 + 3~6 次 OCR：
+        // 22:35 实测 241 秒里跑了 394 轮识别、平均 64ms/轮，整机掉帧；
+        // 而且这些战斗裁块经常满足 looks_like_offer，把 miss_count 清零，
+        // 收窗要的「连续 8 轮无卡位」永远凑不齐 —— 「选完还挂很久」就是它。
+        //
+        // 闸门本身很便宜（一条 2560×89 横带 + 像素统计 ≈ 18ms），但也没必要每 150ms
+        // 抓一次：结果缓存 300ms，每 4 秒强制放行一次作为安全网（对齐 GATE_FORCE_MS）。
+        let now = Instant::now();
+        let since = state
+            .engine
+            .lock()
+            .unwrap()
+            .last_detector_at
+            .map(|t| now.duration_since(t))
+            .unwrap_or(Duration::from_secs(3600));
+        let force_open = since >= Duration::from_millis(GATE_FORCE_MS);
+        let due = force || force_open || since >= Duration::from_millis(300);
+        let open = if due {
+            // 先盖时间戳：offer_band_gate 内部靠它判断「距上次全量检测多久」，
+            // 不先写的话它会把每一轮都当成 overdue 直接放行。
+            state.engine.lock().unwrap().last_detector_at = Some(now);
+            let open = force_open || offer_band_gate(state, force);
+            state.engine.lock().unwrap().last_gate_open = open;
+            open
+        } else {
+            state.engine.lock().unwrap().last_gate_open
+        };
+        if !open {
             gated_out = true;
         }
     }
@@ -1123,16 +1222,8 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         //
         // 只有浮层真的挂着（或这一轮还没收尾）才值得花一次 OCR 去确认「选完了没」：
         // 战斗画面里浮层早就收了，再 OCR 一遍底部提示纯属白烧 CPU。
-        let need_close_check = {
-            let e = state.engine.lock().unwrap();
-            e.overlay_visible || e.in_round
-        };
-        // 用带 0.9s 限流的版本：miss 期间每 300ms 做一次 1600×300 的 OCR 既拖慢
-        // 主循环，又会因重抽动画的一帧抖动读不到提示而误累加 hide_hint_misses。
-        let hint = need_close_check && offer_hint_gate(state, miss_count <= 2);
+        let (hint, pick_done) = close_check(state, miss_count <= 2, false);
         let snap = crate::picker::snapshot();
-        let mut e = state.engine.lock().unwrap();
-        e.hide_hint_misses = if hint { 0 } else { e.hide_hint_misses.saturating_add(1) };
         // 只认这些明确的「已离开对局」状态；预览用的 ChampSelect 不该误伤当前推荐。
         let game_left = matches!(
             snap.phase.as_str(),
@@ -1142,53 +1233,17 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         // 动效盖住。门槛太低会把「还没选完」误判成「选完了」直接收窗——用户没选
         // 海克斯推荐就没了。连续 miss 拉到 8 轮（~2.4s）且提示也丢了 8 轮才收，
         // 同时满足才收，动画期不会再误伤。
-        let pick_done = e.miss_count >= 8 && e.hide_hint_misses >= 8;
+        //
         // 排障：卡位早就没了、提示却一直在，说明这一轮还没结束（或者提示 OCR 读不出来）。
         // 只在第 8 轮打一条，避免刷屏；这条能直接区分「收窗慢」是卡在轮数还是卡在提示。
-        if !game_left && !pick_done && e.miss_count == 8 && e.overlay_visible {
-            log::info!(
-                "卡位已消失 8 轮，但底部「隐藏海克斯」提示仍在（hint_misses=0）：保留浮层等提示消失"
-            );
+        if hint && !game_left && !pick_done && miss_count == 8 {
+            let vis = state.engine.lock().unwrap().overlay_visible;
+            if vis {
+                log::info!("卡位已消失 8 轮，但底部「隐藏海克斯」提示仍在：保留浮层等提示消失");
+            }
         }
         if game_left || pick_done {
-            if pick_done && !game_left {
-                log::info!(
-                    "本轮海克斯已选完，收窗：连续 {} 轮无卡位 + 提示消失 {} 轮",
-                    e.miss_count,
-                    e.hide_hint_misses
-                );
-            }
-            let was_hero = e.hero_mode;
-            if e.in_round {
-                e.in_round = false;
-                e.last_triple = None;
-                e.status = "等待三选一界面…".into();
-            }
-            e.last_sig = None;
-            e.last_payload = None;
-            e.hero_sig = None;
-            e.hero_rows.clear();
-            e.hero_mode = false;
-            e.same_sig = 0;
-            // 这轮三选一结束：累计证据清零，下一轮从零开始确认
-            e.tracker.reset();
-            e.last_conf = vec![0.0; e.last_conf.len().max(4)];
-            e.payload_conf = 0.0;
-            e.confirmed_slots = 0;
-            let overlay_visible = e.overlay_visible;
-            drop(e);
-            if was_hero {
-                let _ = app.emit_to("overlay", "hero-clear", ());
-            }
-            if overlay_visible {
-                // 游戏阶段的收窗不能被选人标注的残留状态挡住：LCU 阶段切换有延迟，
-                // LAST_BENCH 没清时 bench_visible 会一直是 true → 卡片留在屏幕上。
-                crate::picker::clear_stale_bench(app);
-                // 只 hide 窗口不够：WebView2 里 DOM 还留着上一轮的卡片，
-                // 下次 show 时 sig 没变就不重绘，看到的就是"选完了还挂着"。
-                let _ = app.emit_to("overlay", "overlay-clear", ());
-                let _ = hide(app);
-            }
+            finish_round(app, state, pick_done && !game_left);
         }
         return None;
     }
@@ -1232,7 +1287,10 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     };
     {
         let mut e = state.engine.lock().unwrap();
-        e.miss_count = 0;
+        // 注意：这里**不能**无条件把 miss_count 清零。固定坐标兜底裁出来的战斗画面
+        // 经常满足 looks_like_offer（像素统计很松），若清零，收窗要的「连续 8 轮
+        // 无卡位」永远凑不齐 —— 「选完海克斯还挂很久」的直接原因。
+        // 清零只发生在真正确认出符文的时候（见下面 confirmed_slots 赋值处）。
         let same = !fresh;
         if same {
             e.same_sig = e.same_sig.saturating_add(1);
@@ -1250,6 +1308,15 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         let complete = e.confirmed_slots >= crops.len();
         let retry_budget = if complete { 8 } else { 28 };
         if !force && same && (complete || e.same_sig >= retry_budget) {
+            if !complete {
+                // 画面没变、又一直认不出来：这一轮同样算「没确认出符文」，
+                // 收窗计数器要照常推进，否则静止的战斗画面会把浮层一直挂着。
+                drop(e);
+                let (_, done) = close_check(state, false, true);
+                if done {
+                    finish_round(app, state, true);
+                }
+            }
             return None;
         }
     }
@@ -1465,6 +1532,11 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             .collect();
         e.payload_conf = outcome.payload_confidence;
         e.confirmed_slots = outcome.confirmed;
+        if outcome.confirmed > 0 {
+            // 真的确认出符文了 = 卡还在，这一轮的收窗计数从头开始。
+            e.miss_count = 0;
+            e.hide_hint_misses = 0;
+        }
         e.last_ocr_ms = ocr_ms;
     }
     log::info!(
@@ -1495,21 +1567,30 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     let hint_seen = partial_base && !exact_row && offer_hint_gate(state, false);
     let partial_ok = exact_row || hint_seen;
     if !gate_passes && !single_ok && !partial_ok {
-        let mut e = state.engine.lock().unwrap();
-        e.weak_count = e.weak_count.saturating_add(1);
-        let weak = e.weak_count;
-        e.status = format!("识别中 {} · OCR {:.0}ms", outcome.summary(), ocr_ms);
-        if weak == 6 {
-            // HexBox 状态机：retained:visible_augment_frame_ocr_empty —— 画面还在但 OCR 读不出，
-            // 属于识别抖动，不该清掉已经确认的推荐。只有「确认卡牌消失」才允许收窗。
-            if s.dev_mode && s.dump_offer_crops {
-                drop(e);
-                dump_offer_failure(&crops, &raws);
-                e = state.engine.lock().unwrap();
+        let weak = {
+            let mut e = state.engine.lock().unwrap();
+            e.weak_count = e.weak_count.saturating_add(1);
+            let weak = e.weak_count;
+            e.status = format!("识别中 {} · OCR {:.0}ms", outcome.summary(), ocr_ms);
+            if weak == 6 {
+                // HexBox 状态机：retained:visible_augment_frame_ocr_empty —— 画面还在但 OCR 读不出，
+                // 属于识别抖动，不该清掉已经确认的推荐。只有「确认卡牌消失」才允许收窗。
+                e.status = "画面仍在 · 识别中，保留上次确认".into();
             }
-            e.status = "画面仍在 · 识别中，保留上次确认".into();
-            drop(e);
+            weak
+        };
+        if weak == 6 {
+            if s.dev_mode && s.dump_offer_crops {
+                dump_offer_failure(&crops, &raws);
+            }
             log::info!("连续 6 次没通过确认门槛，但海克斯画面仍在：保留上次确认结果");
+        }
+        // 像素像三选一、一张都没确认：这一轮必须按「没确认出符文」记账。
+        // 之前这条路径直接 return，收窗计数器原地不动 —— 战斗画面里固定坐标裁块
+        // 反复满足 looks_like_offer，浮层就一直挂着。
+        let (_, done) = close_check(state, false, true);
+        if done {
+            finish_round(app, state, true);
         }
         return None;
     }
@@ -2201,6 +2282,14 @@ pub fn warm_up(app: &tauri::AppHandle) {
                 Err(e) => log::warn!("预热：检测器加载失败（稍后重试）: {e}"),
             }
         }
+    } else {
+        // 22:35 实测：模型没了之后程序**静默**退回固定坐标，用户只会看到
+        // 「选完不收窗 + 整机掉帧」，根本猜不到是模型缺失。必须吵一点。
+        log::warn!(
+            "未找到卡牌检测模型 own-card-detector.onnx（%LOCALAPPDATA%\\HexBox\\models 或数据目录），\
+             已退回固定坐标兜底：定位精度下降，且每轮都要多花 OCR。装回 HexBox 或把模型放进数据目录即可恢复。",
+        );
+        state.engine.lock().unwrap().status = "检测器模型缺失 · 固定坐标兜底".into();
     }
 
     // 2) OCR 会话
