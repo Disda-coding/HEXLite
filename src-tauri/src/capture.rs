@@ -20,7 +20,8 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::HiDpi::{SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
 use windows::Win32::UI::WindowsAndMessaging::{
-    FindWindowW, GetAncestor, GetClientRect, GetForegroundWindow, IsIconic, GA_ROOT,
+    FindWindowW, GetAncestor, GetClientRect, GetForegroundWindow, GetWindow, GetWindowRect,
+    GetWindowThreadProcessId, IsIconic, IsWindowVisible, WindowFromPoint, GA_ROOT, GW_HWNDNEXT,
 };
 
 /// RGB24 图像（每像素 3 字节）
@@ -96,38 +97,66 @@ pub fn client_active() -> bool {
     }
 }
 
-/// 在给定的一组屏幕点上取「最上层窗口」，统计有多少点落到了**别人**的窗口上。
-/// 自己的进程（浮层/出装/控制台）不算遮挡 —— 浮层本身是 WS_EX_TRANSPARENT，
-/// WindowFromPoint 一般直接跳过，但按 PID 再排一次更稳。
-fn foreign_hits(target: HWND, pts: &[(i32, i32)]) -> usize {
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
-    let self_pid = std::process::id();
-    let mut target_pid = 0u32;
+fn pid_of(h: HWND) -> u32 {
+    let mut pid = 0u32;
     unsafe {
-        let _ = GetWindowThreadProcessId(target, Some(&mut target_pid));
+        let _ = GetWindowThreadProcessId(h, Some(&mut pid));
     }
-    let mut foreign = 0usize;
-    for &(px, py) in pts {
-        unsafe {
-            let h = WindowFromPoint(POINT { x: px, y: py });
-            if h.is_invalid() {
-                continue;
-            }
+    pid
+}
+
+fn rect_contains(h: HWND, px: i32, py: i32) -> bool {
+    unsafe {
+        if !IsWindowVisible(h).as_bool() || IsIconic(h).as_bool() {
+            return false;
+        }
+        let mut r = RECT::default();
+        if GetWindowRect(h, &mut r).is_err() {
+            return false;
+        }
+        px >= r.left && px < r.right && py >= r.top && py < r.bottom
+    }
+}
+
+/// 从最上层往下找真正盖住这个点的「别人窗口」。
+///
+/// 不能只看 `WindowFromPoint` 返回的那个窗口：我们的浮层是置顶 + 鼠标穿透，
+/// 正好压在采样点上时它会被返回，按 PID 排掉自己后就误判成「没有遮挡」，
+/// 而它下面那层真正的外部窗口被完全漏掉 —— 正是「别的窗口盖住了还露着胜率」的根因。
+/// 这里沿 z-order 一路往下走，跳过自己的窗口和目标客户端（以及游戏自己的进程），
+/// 直到碰到目标窗口为止；中途遇到任何覆盖该点的外部窗口就算被遮挡。
+fn foreign_window_at(target: HWND, px: i32, py: i32) -> bool {
+    let self_pid = std::process::id();
+    let target_pid = pid_of(target);
+    // 游戏窗口和客户端不是同一个进程；对局客户端自己弹的窗口不该算「别人」
+    let game_pid = game_window().map(pid_of).unwrap_or(0);
+    unsafe {
+        let mut h = WindowFromPoint(POINT { x: px, y: py });
+        let mut guard = 0;
+        while !h.is_invalid() && guard < 32 {
+            guard += 1;
             let root = GetAncestor(h, GA_ROOT);
+            if root.is_invalid() {
+                break;
+            }
+            if rect_contains(root, px, py) {
+                let pid = pid_of(root);
+                if pid != self_pid && pid != target_pid && (game_pid == 0 || pid != game_pid) {
+                    return true;
+                }
+            }
             if root == target {
-                continue;
+                break;
             }
-            let mut pid = 0u32;
-            let _ = GetWindowThreadProcessId(root, Some(&mut pid));
-            // 自己的浮层、以及客户端/游戏自己弹的子窗口（英雄交换请求、结算面板等）
-            // 都不算遮挡 —— 只有真正「别人的窗口」压上来才收
-            if pid == self_pid || pid == target_pid {
-                continue;
-            }
-            foreign += 1;
+            h = GetWindow(root, GW_HWNDNEXT).unwrap_or_default();
         }
     }
-    foreign
+    false
+}
+
+/// 采样点里有多少个被别的窗口盖住（自己进程的浮层不算）
+fn foreign_hits(target: HWND, pts: &[(i32, i32)]) -> usize {
+    pts.iter().filter(|&&(px, py)| foreign_window_at(target, px, py)).count()
 }
 
 /// 客户端（选人界面）是否被别的窗口盖住。

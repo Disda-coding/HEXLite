@@ -184,6 +184,7 @@ pub fn tick(app: &tauri::AppHandle) {
     // 判定带迟滞（连续 2 轮被盖住才收、连续 2 轮没被盖住才再出），避免边缘抖动造成闪烁。
     // 顺带省掉被遮挡期间的截图与识别 —— 那时截到的是别人的窗口，本来也认不出东西。
     if crate::capture::client_occluded_stable() {
+        log_change("occluded", "选人客户端被别的窗口盖住，收起全部标注与浮层", false);
         hide(app);
         return;
     }
@@ -381,6 +382,32 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
         return false;
     };
     let rect_key = format!("{cx}|{cy}|{cw}|{ch}");
+    // 客户端窗口刚被移动：缓存/兜底里的卡位都属于旧位置，继续画必然错位。
+    // 这一轮先清干净并收起，下一轮窗口稳定后重新截屏定位；拖动过程中宁可不标，
+    // 也不要把上一位置的胜率贴到新窗口的英雄下面。
+    let moved = {
+        let mut g = last_client_rect().lock().unwrap();
+        let changed = g.as_ref().map(|p| p != &rect_key).unwrap_or(false);
+        *g = Some(rect_key.clone());
+        changed
+    };
+    if moved {
+        if let Ok(mut c) = bench_cache().lock() {
+            *c = None;
+        }
+        if let Ok(mut f) = bench_fail().lock() {
+            *f = None;
+        }
+        if let Ok(mut h) = bench_hold().lock() {
+            *h = None;
+        }
+        if let Ok(mut h) = hero_hold().lock() {
+            *h = None;
+        }
+        log_change("bench-moved", "客户端窗口移动，标注已收起并重新定位", false);
+        hide_bench(app);
+        return false;
+    }
     let sig = format!(
         "{}|{}",
         rect_key,
@@ -553,6 +580,12 @@ fn bench_fail() -> &'static Mutex<Option<(String, u64)>> {
     F.get_or_init(|| Mutex::new(None))
 }
 
+/// 上一次看到的客户端客户区矩形签名。窗口一移动，旧卡位/旧兜底坐标全部作废。
+fn last_client_rect() -> &'static Mutex<Option<String>> {
+    static R: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+    R.get_or_init(|| Mutex::new(None))
+}
+
 /// 替补席定位缓存：(签名, 卡矩形, 整排带)
 fn bench_cache() -> &'static Mutex<Option<(String, Vec<crate::bench::Card>, (i32, i32, i32, i32))>> {
     static C: OnceLock<Mutex<Option<(String, Vec<crate::bench::Card>, (i32, i32, i32, i32))>>> = OnceLock::new();
@@ -654,6 +687,11 @@ pub fn bench_visible(app: &tauri::AppHandle) -> bool {
 /// 贸然 hide 会把刚上屏的推荐浮层关掉。
 fn hide_bench(app: &tauri::AppHandle) {
     let _ = app.emit_to("overlay", "bench-clear", ());
+    // bench-clear 只清替补席那一层；左侧队友胜利/等级是另一条 hero-picks 通道，
+    // 不推空内容就一直留在屏幕上（表现为「收窗了但胜率还露着」）。
+    let _ = app.emit_to("overlay", "hero-picks", serde_json::json!({
+        "scale": 1.0, "rows": [], "ox": 0, "oy": 0,
+    }));
     if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
         *g = None;
     }
