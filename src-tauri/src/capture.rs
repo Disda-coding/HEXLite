@@ -179,7 +179,34 @@ pub fn client_occluded() -> bool {
     foreign_hits(target, &pts) >= 2
 }
 
-/// 游戏窗口（对局中）是否被别的窗口盖住：3×3 网格采样。
+/// 游戏浮层 / 识别区采样点（相对客户区比例，供单测锁定范围）。
+/// 来自日志实测：浮层 y∈[0.02,0.27]，三卡中心 y≈0.42，出装窗贴右上角。
+fn game_draw_samples(x: i32, y: i32, w: i32, h: i32) -> Vec<(i32, i32)> {
+    let mut pts = Vec::with_capacity(13);
+    for fx in [0.25, 0.40, 0.50, 0.60, 0.75] {
+        for fy in [0.08, 0.22] {
+            pts.push((x + (w as f64 * fx) as i32, y + (h as f64 * fy) as i32));
+        }
+    }
+    for fx in [0.31, 0.50, 0.69] {
+        pts.push((x + (w as f64 * fx) as i32, y + (h as f64 * 0.42) as i32));
+    }
+    pts
+}
+
+/// 右上角出装窗采样点：窗口很小，盖住 1 点就收（不收就压在别人窗口上）。
+fn gear_samples(x: i32, y: i32, w: i32, h: i32) -> [(i32, i32); 2] {
+    [
+        (x + (w as f64 * 0.95) as i32, y + (h as f64 * 0.06) as i32),
+        (x + (w as f64 * 0.95) as i32, y + (h as f64 * 0.12) as i32),
+    ]
+}
+
+/// 游戏窗口（对局中）是否被别的窗口盖住。
+///
+/// **只在「我们真正画东西 / 真正要抓图识别」的地方采样**，不要铺满整个游戏窗口：
+/// 用户拿别的窗口盖住小地图、聊天框、底部血条时，那里既没有我们的浮层，也不影响
+/// 三卡截图识别，收窗纯属误判；而窗口边缘在采样点上抖一下就会 hide/show 来回闪。
 pub fn game_occluded() -> bool {
     let Some(target) = game_window() else {
         return false;
@@ -187,32 +214,43 @@ pub fn game_occluded() -> bool {
     let Some((x, y, w, h)) = game_client_rect() else {
         return false;
     };
-    let mut pts = Vec::with_capacity(9);
-    for fx in [0.2, 0.5, 0.8] {
-        for fy in [0.15, 0.5, 0.85] {
-            pts.push((x + (w as f64 * fx) as i32, y + (h as f64 * fy) as i32));
-        }
+    // 浮层 / 识别区：盖住 2 点就算（一个窗口边缘压过来通常覆盖 2 点以上）
+    if foreign_hits(target, &game_draw_samples(x, y, w, h)) >= 2 {
+        return true;
     }
-    foreign_hits(target, &pts) >= 3
+    foreign_hits(target, &gear_samples(x, y, w, h)) >= 1
 }
 
-/// 带迟滞的遮挡判定：连续 2 轮被盖住才返回 true（收窗），连续 2 轮没被盖住才恢复。
-/// 不加迟滞的话，窗口边缘在采样点上抖一下就是一次显隐 —— 那正是「闪烁」的来源。
-/// `slot` 用来区分客户端 / 游戏两条链路（0 = 客户端，1 = 游戏）。
+/// 带**时间迟滞**的遮挡判定：持续被盖 >= 700ms 才收窗，持续没盖 >= 1500ms 才恢复。
+///
+/// 之前用「连续 2 轮」计数，但 tick 与 sync_gear 两条链路会以不同频率交替调用同一个
+/// slot，轮数会被交错推进；窗口边缘在采样点上抖一下就足以让状态翻转，表现为闪烁。
+/// 用时间戳就不受调用频率影响：收窗要稳，恢复要更稳。
+/// `slot` 区分客户端 / 游戏两条链路（0 = 客户端，1 = 游戏）。
 fn occluded_stable(slot: usize, now: bool) -> bool {
-    static STATE: [Mutex<(u32, u32, bool)>; 2] = [Mutex::new((0, 0, false)), Mutex::new((0, 0, false))];
+    static STATE: [Mutex<(Option<Instant>, Option<Instant>, bool)>; 2] = [
+        Mutex::new((None, None, false)),
+        Mutex::new((None, None, false)),
+    ];
     let Ok(mut g) = STATE[slot].lock() else { return now };
+    let t = Instant::now();
+    if g.0.is_none() {
+        g.0 = Some(t);
+    }
+    if g.1.is_none() {
+        g.1 = Some(t);
+    }
     if now {
-        g.0 = g.0.saturating_add(1);
-        g.1 = 0;
-        if g.0 >= 2 {
+        g.1 = Some(t);
+        if !g.2 && t.duration_since(g.0.unwrap()) >= Duration::from_millis(700) {
             g.2 = true;
+            log::info!("{}遮挡判定：连续被盖，收起浮层", if slot == 0 { "客户端" } else { "游戏" });
         }
     } else {
-        g.1 = g.1.saturating_add(1);
-        g.0 = 0;
-        if g.1 >= 2 {
+        g.0 = Some(t);
+        if g.2 && t.duration_since(g.1.unwrap()) >= Duration::from_millis(1500) {
             g.2 = false;
+            log::info!("{}遮挡判定：遮挡消失，恢复浮层", if slot == 0 { "客户端" } else { "游戏" });
         }
     }
     g.2
@@ -738,6 +776,23 @@ fn capture_auto(x: i32, y: i32, w: i32, h: i32) -> Result<RgbImage> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn occlusion_samples_stay_in_draw_band() {
+        // 1600×900 客户区，原点偏移 (100, 50)
+        let pts = game_draw_samples(100, 50, 1600, 900);
+        assert!(!pts.is_empty());
+        for (px, py) in &pts {
+            let fy = (*py - 50) as f64 / 900.0;
+            // 关键点：采样点绝不能落到下半屏。小地图/聊天框/血条被盖不该收浮层。
+            assert!((0.05..0.45).contains(&fy), "采样点落到了非绘制区: fy={fy}");
+        }
+        // 出装窗采样点必须在右上角
+        for (px, py) in gear_samples(100, 50, 1600, 900) {
+            assert!((px - 100) as f64 / 1600.0 > 0.9);
+            assert!((py - 50) as f64 / 900.0 < 0.2);
+        }
+    }
 
     fn img(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 3]) -> RgbImage {
         let mut data = Vec::with_capacity((w * h * 3) as usize);
