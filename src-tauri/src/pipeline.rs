@@ -454,6 +454,11 @@ pub fn sync_gear(app: &tauri::AppHandle) {
         }
         e.last_gear_sync = Some(Instant::now());
     }
+    // 游戏被别的窗口盖住：出装窗是置顶的，不收就会压在别人的窗口上
+    if capture::game_occluded_stable() {
+        hide_gear(app);
+        return;
+    }
     let (hero, source, phase) = {
         let e = state.engine.lock().unwrap();
         (resolve_hero(&s, &e), e.hero_source.clone(), e.phase.clone())
@@ -784,6 +789,17 @@ fn signature(crops: &[Crop]) -> u64 {
 pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
     let state = app.state::<Shared>();
     let s = state.settings.lock().unwrap().clone();
+    // 游戏被别的窗口盖住：收起浮层并停手。置顶浮层不收会压在别人的窗口上，
+    // 而且此时抓屏抓的是别人的窗口，识别出来的全是垃圾（实测读到聊天文字）。
+    // 判定带迟滞，避免窗口边缘抖动造成闪烁。
+    if capture::game_occluded_stable() {
+        let vis = state.engine.lock().map(|e| e.overlay_visible).unwrap_or(false);
+        if vis {
+            let _ = hide(app);
+        }
+        hide_gear(app);
+        return None;
+    }
     // 「是不是在大乱斗对局里」读的是 picker 缓存好的 LCU 快照，零成本。
     // 刻意在拿 engine 锁**之前**问：避免 engine → picker 的锁嵌套（picker 里
     // 也有拿 engine 锁的地方，虽然目前没有反向嵌套，但别给以后留坑）。

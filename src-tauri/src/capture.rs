@@ -96,6 +96,109 @@ pub fn client_active() -> bool {
     }
 }
 
+/// 在给定的一组屏幕点上取「最上层窗口」，统计有多少点落到了**别人**的窗口上。
+/// 自己的进程（浮层/出装/控制台）不算遮挡 —— 浮层本身是 WS_EX_TRANSPARENT，
+/// WindowFromPoint 一般直接跳过，但按 PID 再排一次更稳。
+fn foreign_hits(target: HWND, pts: &[(i32, i32)]) -> usize {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, WindowFromPoint};
+    let self_pid = std::process::id();
+    let mut target_pid = 0u32;
+    unsafe {
+        let _ = GetWindowThreadProcessId(target, Some(&mut target_pid));
+    }
+    let mut foreign = 0usize;
+    for &(px, py) in pts {
+        unsafe {
+            let h = WindowFromPoint(POINT { x: px, y: py });
+            if h.is_invalid() {
+                continue;
+            }
+            let root = GetAncestor(h, GA_ROOT);
+            if root == target {
+                continue;
+            }
+            let mut pid = 0u32;
+            let _ = GetWindowThreadProcessId(root, Some(&mut pid));
+            // 自己的浮层、以及客户端/游戏自己弹的子窗口（英雄交换请求、结算面板等）
+            // 都不算遮挡 —— 只有真正「别人的窗口」压上来才收
+            if pid == self_pid || pid == target_pid {
+                continue;
+            }
+            foreign += 1;
+        }
+    }
+    foreign
+}
+
+/// 客户端（选人界面）是否被别的窗口盖住。
+/// 采样点挑在我们真正画东西的地方：顶部替补席那一排 + 左侧英雄标签区。
+/// 只要有 2 个点落在别人窗口上就算被盖住（一个窗口压住其中一块就够）。
+pub fn client_occluded() -> bool {
+    let Some(target) = client_window() else {
+        return false;
+    };
+    let Some((x, y, w, h)) = client_rect() else {
+        return false;
+    };
+    let mut pts = Vec::with_capacity(8);
+    for fx in [0.30, 0.40, 0.50, 0.60, 0.70] {
+        pts.push((x + (w as f64 * fx) as i32, y + (h as f64 * 0.05) as i32));
+    }
+    for fy in [0.30, 0.50, 0.70] {
+        pts.push((x + (w as f64 * 0.30) as i32, y + (h as f64 * fy) as i32));
+    }
+    foreign_hits(target, &pts) >= 2
+}
+
+/// 游戏窗口（对局中）是否被别的窗口盖住：3×3 网格采样。
+pub fn game_occluded() -> bool {
+    let Some(target) = game_window() else {
+        return false;
+    };
+    let Some((x, y, w, h)) = game_client_rect() else {
+        return false;
+    };
+    let mut pts = Vec::with_capacity(9);
+    for fx in [0.2, 0.5, 0.8] {
+        for fy in [0.15, 0.5, 0.85] {
+            pts.push((x + (w as f64 * fx) as i32, y + (h as f64 * fy) as i32));
+        }
+    }
+    foreign_hits(target, &pts) >= 3
+}
+
+/// 带迟滞的遮挡判定：连续 2 轮被盖住才返回 true（收窗），连续 2 轮没被盖住才恢复。
+/// 不加迟滞的话，窗口边缘在采样点上抖一下就是一次显隐 —— 那正是「闪烁」的来源。
+/// `slot` 用来区分客户端 / 游戏两条链路（0 = 客户端，1 = 游戏）。
+fn occluded_stable(slot: usize, now: bool) -> bool {
+    static STATE: [Mutex<(u32, u32, bool)>; 2] = [Mutex::new((0, 0, false)), Mutex::new((0, 0, false))];
+    let Ok(mut g) = STATE[slot].lock() else { return now };
+    if now {
+        g.0 = g.0.saturating_add(1);
+        g.1 = 0;
+        if g.0 >= 2 {
+            g.2 = true;
+        }
+    } else {
+        g.1 = g.1.saturating_add(1);
+        g.0 = 0;
+        if g.1 >= 2 {
+            g.2 = false;
+        }
+    }
+    g.2
+}
+
+/// 客户端是否**稳定地**被盖住（见 [`occluded_stable`]）
+pub fn client_occluded_stable() -> bool {
+    occluded_stable(0, client_occluded())
+}
+
+/// 游戏窗口是否**稳定地**被盖住
+pub fn game_occluded_stable() -> bool {
+    occluded_stable(1, game_occluded())
+}
+
 /// 客户端 UI 固定按 1280×720 设计、等比缩放居中显示（窗口非 16:9 时左右或上下留黑）。
 /// 返回 UI 左上角的屏幕坐标与缩放比，选人界面的英雄名坐标都以这个 1280×720 为基准。
 pub fn client_ui_frame() -> Option<(f64, f64, f64)> {

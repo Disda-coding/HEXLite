@@ -180,6 +180,13 @@ pub fn tick(app: &tauri::AppHandle) {
     if now_secs() < PREVIEW_UNTIL.load(Ordering::Relaxed) {
         return;
     }
+    // 被别的窗口盖住就收窗：标注是置顶的，不收的话会画在别人的窗口上面。
+    // 判定带迟滞（连续 2 轮被盖住才收、连续 2 轮没被盖住才再出），避免边缘抖动造成闪烁。
+    // 顺带省掉被遮挡期间的截图与识别 —— 那时截到的是别人的窗口，本来也认不出东西。
+    if crate::capture::client_occluded_stable() {
+        hide(app);
+        return;
+    }
     let cat = {
         let state = app.state::<crate::Shared>();
         let g = state.catalog.lock().unwrap();
