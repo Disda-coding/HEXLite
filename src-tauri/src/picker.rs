@@ -462,11 +462,17 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
         }
         None => {
             // 被别的窗口盖住 / 界面还没画好：沿用上一次的定位和名单，标注原地不动。
-            // 名单用**旧的**（和旧几何配套），否则新名单配旧卡位会把胜率贴错英雄。
+            // 名单必须和几何配套 —— **但只有名单没变才能沿用**：有人换了英雄之后
+            // 卡位上已经是新头像，再画旧名单就是把胜率贴到错的英雄下面
+            // （用户说的「胜率对不上英雄头像」）。名单变了就宁可本轮不标，等重新定位。
             let held = {
                 let g = bench_hold().lock().unwrap();
                 g.as_ref()
-                    .filter(|h| h.rect == rect_key && now_secs().saturating_sub(h.at) < HOLD_SECS)
+                    .filter(|h| {
+                        h.rect == rect_key
+                            && h.ids == bench
+                            && now_secs().saturating_sub(h.at) < HOLD_SECS
+                    })
                     .map(|h| (h.ids.clone(), h.cards.clone(), h.band))
             };
             if let Some((ids, cards, band)) = held {
@@ -475,8 +481,8 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
                 show_bench(app, &cards, band, &ids, cat, space_below);
                 return true;
             }
-            // 界面还没画好 / 换了布局：这一轮先不标，3 秒后重试；缓存里不存失败结果
-            log_change("bench-miss", "替补席识别失败，本轮不标", false);
+            // 界面还没画好 / 换了布局 / 名单变了：这一轮先不标，3 秒后重试；缓存里不存失败结果
+            log_change("bench-miss", "替补席识别失败或名单已变，本轮不标", false);
             if !blocked {
                 if let Ok(mut g) = bench_fail().lock() {
                     *g = Some((sig, now_secs()));
@@ -539,23 +545,50 @@ fn hero_layer(
         (400.0 * s).round() as i32,
     );
     let now = now_secs();
-    let fresh = {
+    // 左侧 5 行的英雄**以 LCU 的我方名单为准**（cell 顺序 = 画面上从上到下），
+    // OCR 只用来补 LCU 还没同步到的空位。
+    //
+    // 之前完全依赖 OCR（engine.hero_rows），两个问题：
+    //  1) OCR 常只认出 4 行（日志一直是 `hero render 4 行`），第 5 行永远没有标签；
+    //  2) 有人换英雄后 OCR 一时读不到 → hero_hold 沿用旧名字最长 120 秒，
+    //     新头像旁边贴的是**旧英雄**的胜率 —— 用户说的「胜率对不上英雄头像」。
+    let lcu_rows: Vec<(usize, String)> = state()
+        .lock()
+        .map(|s| {
+            s.rows
+                .iter()
+                .filter(|r| r.side == "ally")
+                .map(|r| ((r.slot - 1).max(0) as usize, r.name.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let ocr_rows = {
         let st = app.state::<crate::Shared>();
         let e = st.engine.lock().unwrap();
         e.hero_rows.clone()
     };
-    let rows = if !fresh.is_empty() {
-        if let Ok(mut g) = hero_hold().lock() {
-            *g = Some((fresh.clone(), now));
+    let mut rows = lcu_rows;
+    for (idx, name) in ocr_rows {
+        if rows.len() >= 5 {
+            break;
         }
-        fresh
-    } else {
+        // 同一行或同一个英雄只留一份：OCR 的行号偶尔会偏
+        if rows.iter().any(|(i, n)| *i == idx || n == &name) {
+            continue;
+        }
+        rows.push((idx, name));
+    }
+    if rows.is_empty() {
+        // LCU 和 OCR 都没给：沿用上一次（最多 HOLD_SECS），避免动画期闪一下
         let g = hero_hold().lock().unwrap();
         match g.as_ref() {
-            Some((r, at)) if now.saturating_sub(*at) < HOLD_SECS => r.clone(),
+            Some((r, at)) if now.saturating_sub(*at) < HOLD_SECS => rows = r.clone(),
             _ => return None,
         }
-    };
+    } else if let Ok(mut g) = hero_hold().lock() {
+        *g = Some((rows.clone(), now));
+    }
+    rows.sort_by_key(|(i, _)| *i);
     let items: Vec<serde_json::Value> = rows
         .iter()
         .filter_map(|(idx, name)| {

@@ -872,6 +872,15 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
             e.overlay_visible
         };
         if vis {
+            // 选人阶段 overlay 归 picker 摆（替补席标注 + 队友标签都画在里面）。
+            // **只要客户端还在选人、标注在屏，就一律不许在这里 clear/hide** ——
+            // 用户点一下别的窗口（哪怕只盖住客户端一角），client_active() 立刻为 false，
+            // 原来这里每 150ms 就 clear_stale_bench + overlay-clear + hide 一次，
+            // picker 300ms 后又 show 回来 —— 这就是「只盖一部分也一直闪」的真凶
+            // （日志里 bench show 的 vis=false->true 每 50~100ms 出现一次）。
+            if phase == "ChampSelect" || crate::picker::bench_visible(app) {
+                return None;
+            }
             // 游戏不在前台：这里一定是游戏阶段，选人标注的残留不能挡住收窗。
             crate::picker::clear_stale_bench(app);
             let _ = app.emit_to("overlay", "overlay-clear", ());
