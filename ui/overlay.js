@@ -137,7 +137,12 @@
   }
 
   let heroSig = '';
+  // 替补席标注在屏时，overlay 这个窗口归它用：英雄标签 / 推荐卡都画在同一个窗口里，
+  // 谁后到谁把对方 clear 掉 —— 两个 300ms 的循环互相清，就是「被别的窗口盖住时闪烁」
+  // 的另一半原因。Rust 侧已经让位，这里再兜一层，保证标注不会被别的内容顶掉。
+  let benchOn = false;
   function renderHeroes(p) {
+    if (benchOn) return;
     const rows = (p && p.rows) || [];
     if (!rows.length) { heroes.style.display = 'none'; return; }
     const sig = JSON.stringify(rows.map((r) => [r.idx, r.name, Math.round(r.wr * 1000), r.tier]));
@@ -216,6 +221,7 @@
 
   let lastSig = '';
   function render(rec) {
+    if (benchOn) return;
     if (!rec || !rec.candidates || !rec.candidates.length) { dbg('render 收到空数据'); return; }
     // 内容没变就不重绘（防止轮询反复重绘造成闪烁）
     const sig = JSON.stringify(rec.candidates.map((c) => [c.slot, c.name, c.rank, Math.round(c.score * 10), c.hero_wr, c.hero_delta_raw == null ? null : Math.round(c.hero_delta_raw * 1000), c.hero_delta_z == null ? null : Math.round(c.hero_delta_z * 10), c.raw_text, Math.round((c.match_score == null ? 100 : c.match_score))])) + '|' + rec.round + '|' + rec.hero_name + '|' + (rec.hero_base == null ? '' : rec.hero_base) + '|' + (rec.items || []).length;
@@ -346,8 +352,9 @@
     const below = Number(p.below || 0);
     const bandH = Number(p.bandH || 0);
     const sig = JSON.stringify([cards.map((c) => [c.x, c.w, c.h, Math.round(c.slot || 0), Math.round(c.wr * 1000), c.tier]), below]);
-    if (sig === benchSig && benchBox.style.display === 'block') return;
+    if (sig === benchSig && benchBox.style.display === 'block') { benchOn = true; return; }
     benchSig = sig;
+    benchOn = true;
     // 与推荐浮层 / 队友标签互斥：同一时刻窗口只有一种用途
     wrap.style.display = 'none';
     heroes.style.display = 'none';
@@ -385,6 +392,7 @@
 
   function clearBench() {
     benchSig = '';
+    benchOn = false;
     benchBox.style.display = 'none';
     benchBox.innerHTML = '';
   }
@@ -408,6 +416,7 @@
       renderHeroes(p);
     });
     T.event.listen('hero-clear', () => {
+      if (benchOn) return;
       clearHeroes();
       if (lastSig) wrap.style.display = 'flex';
     });

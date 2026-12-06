@@ -355,7 +355,15 @@ pub fn tick(app: &tauri::AppHandle) {
 }
 
 /// 在替补席每张卡下面标「胜率 + T 级」。返回是否真的显示出来了。
-/// 定位要截一次客户区底部，按（客户区 + 替补名单）缓存：名单不变就不重复截。
+/// 定位要截一次客户区顶部，按（客户区 + 替补名单）缓存：名单不变就不重复截。
+///
+/// 抗闪烁（用户反馈「被别的窗口盖住就闪」）：
+///  1) 识别失败时**沿用上一次成功的定位**（`bench_hold`），不立刻清空 —— 被遮挡时
+///     截到的是别人的窗口，识别必然失败，原来会 hide → 下轮成功又 show，300ms 一轮
+///     就是肉眼可见的闪；
+///  2) 窗口位置/内容都没变时不再 SetWindowPos + ShowWindow，只补推一次内容
+///     （前端有去重），透明分层少一次重排；
+///  3) pipeline 那边也不再抢这个窗口（见 `bench_visible` 的调用点）。
 fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool {
     if bench.is_empty() {
         hide_bench(app);
@@ -365,12 +373,10 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
         hide_bench(app);
         return false;
     };
+    let rect_key = format!("{cx}|{cy}|{cw}|{ch}");
     let sig = format!(
-        "{}|{}|{}|{}|{}",
-        cx,
-        cy,
-        cw,
-        ch,
+        "{}|{}",
+        rect_key,
         bench.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",")
     );
     let cached = {
@@ -378,29 +384,42 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
         g.as_ref().filter(|c| c.0 == sig).map(|c| (c.1.clone(), c.2))
     };
     // 同一个签名刚失败过就等 3 秒再截：某些客户端布局可能一直识别不出来，
-    // 别每 700ms 白截一张客户区底部（两成屏幕 × 每秒 1.4 次）
+    // 别每 700ms 白截一张客户区顶部（两成屏幕 × 每秒 1.4 次）
+    let mut blocked = false;
     if cached.is_none() {
         let g = bench_fail().lock().unwrap();
         if let Some((fsig, at)) = g.as_ref() {
             if fsig == &sig && now_secs().saturating_sub(*at) < 3 {
-                hide_bench(app);
-                return false;
+                blocked = true;
             }
         }
     }
-    let hit = match cached {
-        Some(v) => Some(v),
-        None => crate::bench::locate(cx, cy, cw, ch, bench.len()).map(|(cards, band)| {
-            if let Ok(mut g) = bench_cache().lock() {
-                *g = Some((sig.clone(), cards.clone(), band));
-            }
-            (cards, band)
-        }),
+    let hit = if blocked {
+        None
+    } else {
+        match cached {
+            Some(v) => Some(v),
+            None => crate::bench::locate(cx, cy, cw, ch, bench.len()).map(|(cards, band)| {
+                if let Ok(mut g) = bench_cache().lock() {
+                    *g = Some((sig.clone(), cards.clone(), band));
+                }
+                (cards, band)
+            }),
+        }
     };
     match hit {
         Some((cards, band)) => {
             if let Ok(mut g) = bench_fail().lock() {
                 *g = None;
+            }
+            if let Ok(mut g) = bench_hold().lock() {
+                *g = Some(Hold {
+                    rect: rect_key.clone(),
+                    ids: bench.to_vec(),
+                    cards: cards.clone(),
+                    band,
+                    at: now_secs(),
+                });
             }
             // 卡片下方到客户区底部还有多少空间：够就放卡下面，不够才压在卡片下沿
             let space_below = (cy + ch) - (band.1 + band.3);
@@ -408,15 +427,55 @@ fn try_show_bench(app: &tauri::AppHandle, bench: &[u64], cat: &Catalog) -> bool 
             true
         }
         None => {
+            // 被别的窗口盖住 / 界面还没画好：沿用上一次的定位和名单，标注原地不动。
+            // 名单用**旧的**（和旧几何配套），否则新名单配旧卡位会把胜率贴错英雄。
+            let held = {
+                let g = bench_hold().lock().unwrap();
+                g.as_ref()
+                    .filter(|h| h.rect == rect_key && now_secs().saturating_sub(h.at) < HOLD_SECS)
+                    .map(|h| (h.ids.clone(), h.cards.clone(), h.band))
+            };
+            if let Some((ids, cards, band)) = held {
+                log_change("bench-hold", "替补席暂时识别不到（被遮挡/界面未就绪），沿用上次定位", false);
+                let space_below = (cy + ch) - (band.1 + band.3);
+                show_bench(app, &cards, band, &ids, cat, space_below);
+                return true;
+            }
             // 界面还没画好 / 换了布局：这一轮先不标，3 秒后重试；缓存里不存失败结果
             log_change("bench-miss", "替补席识别失败，本轮不标", false);
-            if let Ok(mut g) = bench_fail().lock() {
-                *g = Some((sig, now_secs()));
+            if !blocked {
+                if let Ok(mut g) = bench_fail().lock() {
+                    *g = Some((sig, now_secs()));
+                }
             }
             hide_bench(app);
             false
         }
     }
+}
+
+/// 识别失败后最多沿用多久（秒）。客户端被长时间遮挡时标注保持不动，
+/// 遮挡一撤、3 秒内就会重新定位到最新的卡位。
+const HOLD_SECS: u64 = 120;
+
+/// 最近一次成功定位的结果（几何 + 当时的替补名单），识别失败时兜底用。
+struct Hold {
+    rect: String,
+    ids: Vec<u64>,
+    cards: Vec<crate::bench::Card>,
+    band: (i32, i32, i32, i32),
+    at: u64,
+}
+
+fn bench_hold() -> &'static Mutex<Option<Hold>> {
+    static H: OnceLock<Mutex<Option<Hold>>> = OnceLock::new();
+    H.get_or_init(|| Mutex::new(None))
+}
+
+/// 标注窗口当前的几何（物理像素）。位置没变就不重复 SetWindowPos/ShowWindow。
+fn bench_geom() -> &'static Mutex<Option<(i32, i32, i32, i32)>> {
+    static G: OnceLock<Mutex<Option<(i32, i32, i32, i32)>>> = OnceLock::new();
+    G.get_or_init(|| Mutex::new(None))
 }
 
 /// 识别失败缓存：(签名, 失败时间)。同一签名 3 秒内不再截图重试。
@@ -529,6 +588,10 @@ fn hide_bench(app: &tauri::AppHandle) {
     if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
         *g = None;
     }
+    // 几何也作废：下次显示必须重新摆窗口（期间 overlay 可能被挪去干别的了）
+    if let Ok(mut g) = bench_geom().lock() {
+        *g = None;
+    }
 }
 
 /// 在替补席每张卡下面标「胜率 + T 级」。
@@ -594,6 +657,32 @@ fn show_bench(
     // 屏幕上什么都没有」）。多出来的部分全透明，不影响落点（标签按左上角定位）。
     let win_w = bw.max((220.0 * dpr) as i32);
     let win_h = (bh + below_px).max((140.0 * dpr) as i32);
+    let payload = serde_json::json!({
+        "cards": items,
+        "below": extra_css,
+        "bandH": (bh as f64 / dpr).round(),
+    });
+    let geom = (bx, by, win_w, win_h);
+    // 位置和内容都没变、窗口也还可见 → 只补推一次内容，**不动窗口**。
+    // 300ms 一轮的 set_size + set_position + ShowWindow + SetWindowPos 会让透明分层
+    // 重排一次，本身就是闪源；被别的窗口盖住时更糟：pipeline 的收窗逻辑 hide 一次、
+    // 这里又 show 一次，两个循环互相抢同一个 overlay 窗口 = 肉眼可见的闪烁。
+    let unchanged = {
+        let g = bench_geom().lock().unwrap();
+        let last = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock().unwrap();
+        *g == Some(geom) && last.as_ref() == Some(&payload)
+    };
+    if unchanged && win.is_visible().unwrap_or(false) {
+        // 前端按签名去重，这里重复推只是为了兜住「内容被 pipeline 清掉」的情况
+        let _ = app.emit_to("overlay", "bench-labels", payload);
+        return;
+    }
+    if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
+        *g = Some(payload.clone());
+    }
+    if let Ok(mut g) = bench_geom().lock() {
+        *g = Some(geom);
+    }
     // 自检：显示前先抓一帧同一块区域当基线，显示后再抓一帧做逐像素差。
     // 只比「亮像素多不多」会被游戏画面本身骗过去（亮的地方本来就有亮像素），
     // 差帧才说明「这块屏幕的内容真的被我们改了」。
@@ -605,14 +694,6 @@ fn show_bench(
     };
     let _ = win.set_size(tauri::PhysicalSize::new(win_w as u32, win_h as u32));
     let _ = win.set_position(tauri::PhysicalPosition::new(bx, by));
-    let payload = serde_json::json!({
-        "cards": items,
-        "below": extra_css,
-        "bandH": (bh as f64 / dpr).round(),
-    });
-    if let Ok(mut g) = LAST_BENCH.get_or_init(|| Mutex::new(None)).lock() {
-        *g = Some(payload.clone());
-    }
     let was_visible = win.is_visible().unwrap_or(false);
     // 先让窗口在正确位置可见，再推内容：overlay 页面长期存活，事件不会丢，
     // 但先 show 能保证这一帧的窗口尺寸已经是替补席的，标签落点不会被裁。

@@ -850,7 +850,7 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
             e.status = "等游戏窗口…".into();
             e.overlay_visible
         };
-        if vis {
+        if vis && !crate::picker::bench_visible(app) {
             let _ = hide(app);
         }
         return None;
@@ -1141,7 +1141,7 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             if was_hero {
                 let _ = app.emit_to("overlay", "hero-clear", ());
             }
-            if overlay_visible {
+            if overlay_visible && !crate::picker::bench_visible(app) {
                 let _ = hide(app);
             }
         }
@@ -2330,6 +2330,12 @@ fn run_champ_select(app: &tauri::AppHandle, state: &Shared, s: &Settings) -> boo
     if crate::capture::game_window().is_some() {
         return false;
     }
+    // 替补席标注正占着 overlay 窗口：这条路径会去 OCR 左侧英雄名并把**同一个窗口**
+    // 挪到左侧（show_hero_at），300ms 后 picker 又把它挪回顶部 —— 两个循环抢一个
+    // 窗口就是「被别的窗口盖住时闪烁」的主因。标注在屏时这里直接让位。
+    if crate::picker::bench_visible(app) {
+        return true;
+    }
     let Some((ox, oy, scale)) = capture::client_ui_frame() else {
         return false;
     };
@@ -2389,6 +2395,10 @@ fn dump_champ_select_at() {
 
 /// 选人界面：OCR 左侧 5 行英雄名，命中 ≥3 就推送胜率列表并显示；返回是否处于英雄模式
 fn try_hero_list(app: &tauri::AppHandle, state: &Shared, s: &Settings, ox: i32, oy: i32, scale: f64) -> bool {
+    // 替补席标注占着 overlay 时让位（同一个窗口不能两种用途，见 run_champ_select）
+    if crate::picker::bench_visible(app) {
+        return true;
+    }
     let cat = match state.catalog.lock().unwrap().clone() {
         Some(c) => c,
         None => return false,
