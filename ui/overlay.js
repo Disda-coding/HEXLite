@@ -147,6 +147,9 @@
     wrap.style.display = 'none';
     heroes.style.display = 'block';
     const s = p.scale || 1;
+    // 标签的字号/内边距跟着游戏缩放走；下限 0.85 保证 1024×576 下还能看清，
+    // 上限 2 避免 4K 上标签比游戏里的英雄名大出一圈
+    heroes.style.setProperty('--hz-scale', Math.min(2, Math.max(0.85, s)).toFixed(3));
     heroes.innerHTML = rows
       .map((r) => {
         const top = (13 + 79 * r.idx) * s + 15 * s;

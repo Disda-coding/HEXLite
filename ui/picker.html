@@ -103,6 +103,35 @@
   .hud.compact .who span{font-size:9px;}
   .hud.compact .wr b{font-size:13px;}
   .hud.compact footer{padding:4px 10px;}
+
+  /* 迷你档：低分辨率 + 高 DPI 时紧凑排版仍装不下（1024×576@125% 实测差 97px）。
+     丢掉名字/副标题/梯度，只留头像 + 胜率，并排两列 —— 高度砍到三分之一，
+     窗口宽度同时从 320 收到 152（1024 宽的屏上只占 15%，不再糊住右侧面板）。
+     名字没了也不会认错：头像本身就是识别结果，胜率是唯一要看的信息。 */
+  .hud.mini header{padding:3px 7px;}
+  .hud.mini .mode{font-size:10.5px;letter-spacing:0;}
+  .hud.mini .mode small{display:none;}
+  .hud.mini .stamp{display:none;}
+  .hud.mini section{
+    display:grid;grid-template-columns:1fr 1fr;gap:1px 4px;
+    padding:3px 5px 2px;
+  }
+  .hud.mini h3{
+    grid-column:1 / -1;
+    font-size:8.5px;letter-spacing:.06em;margin:0 1px 2px;gap:4px;
+  }
+  .hud.mini h3 em{font-size:8.5px;letter-spacing:0;}
+  .hud.mini .row{height:20px;padding:0 2px;gap:4px;border-radius:4px;}
+  .hud.mini .row + .row{margin-top:0;}
+  .hud.mini .avatar{flex:0 0 19px;width:19px;height:19px;border-radius:4px;font-size:9px;}
+  .hud.mini .who{display:none;}
+  .hud.mini .wr{gap:1px;}
+  .hud.mini .wr b{font-size:11.5px;font-weight:700;letter-spacing:0;}
+  .hud.mini .wr .pct{font-size:8px;}
+  .hud.mini .wr i{display:none;}
+  .hud.mini footer{padding:2px 7px;font-size:8.5px;}
+  .hud.mini footer span:first-child{display:none;}
+
 </style>
 </head>
 <body>

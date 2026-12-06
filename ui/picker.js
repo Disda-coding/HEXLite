@@ -59,9 +59,16 @@ function section(title, note, rows, opts = {}) {
    （与 gear.js 的 gear_fit 同一套路，只依赖 invoke，不依赖未验证的
    window.__TAURI__.webviewWindow / dpi 全局模块）。屏幕装不下时 Rust 返回
    compact=true，前端切紧凑排版再量一次，压缩行距而不是裁掉行。
-   Rust 侧轮询只管位置与显隐，不再 set_size，避免把算好的高度覆盖回去。 */
+
+   紧凑排版仍装不下（实测 1024×576 + Windows 125%：预算 397px，内容 494px，
+   底部 2~3 行看不见）时返回 mini=true：只留头像 + 胜率、两列排，窗口同时收到
+   152 宽。Rust 会记住这个宽度，否则 350ms 一轮的轮询会把窗口宽度打回 320。 */
+const W_FULL = 320; // 与 picker.rs 的 PICKER_W_CSS 一致
+const W_MINI = 152; // 与 PICKER_W_MINI 一致
+
 let lastNeed = -1;
 let compact = false;
+let mini = false;
 let fitting = false;
 
 function scheduleFit() {
@@ -81,8 +88,11 @@ async function fitHud() {
     if (Math.abs(need - lastNeed) < 1.5) return;
     // 浏览器直接打开 picker.html（无 Tauri）：靠 create_picker 的 640 初值兜底，不会裁内容
     if (!invoke) { lastNeed = need; return; }
+    // 切档那一轮 set_size 还没生效，此时量到的是旧宽度下的高度 —— 等下一轮
+    const wantW = mini ? W_MINI : W_FULL;
+    if (Math.abs(window.innerWidth - wantW) > 2) { lastNeed = -1; return; }
 
-    const r = await invoke("picker_fit", { need, compact });
+    const r = await invoke("picker_fit", { need, compact, mini, width: wantW });
     if (r && r.compact && !compact) {
       compact = true;
       hud.classList.add("compact");
@@ -91,9 +101,17 @@ async function fitHud() {
       requestAnimationFrame(fitHud);
       return;
     }
+    if (r && r.mini && !mini) {
+      mini = true;
+      hud.classList.add("mini");
+      lastNeed = -1;
+      debug(`picker fit 迷你档（头像+胜率） need=${need} max=${Number(r.max || 0).toFixed(0)}`);
+      // 不在这里递归量：宽度是异步生效的，等下一轮 render→scheduleFit 再量
+      return;
+    }
     // 成功后才记 lastNeed；中途抛错则下一轮 350ms 会重试
     lastNeed = need;
-    debug(`picker fit need=${need} h=${Number(r && r.h || 0).toFixed(0)} max=${Number(r && r.max || 0).toFixed(0)} compact=${compact}`);
+    debug(`picker fit need=${need} h=${Number(r && r.h || 0).toFixed(0)} max=${Number(r && r.max || 0).toFixed(0)} compact=${compact} mini=${mini}`);
   } catch (e) {
     debug(`picker fit 失败 ${e}`);
   } finally {

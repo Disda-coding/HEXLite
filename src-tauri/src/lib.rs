@@ -398,8 +398,14 @@ fn quit_app(app: &tauri::AppHandle) {
 
 /// 选人浮层按内容实测高度自适配（页面在布局完成后调用）
 #[tauri::command]
-fn picker_fit(app: tauri::AppHandle, need: f64, compact: bool) -> serde_json::Value {
-    picker::fit_height(&app, need, compact)
+fn picker_fit(
+    app: tauri::AppHandle,
+    need: f64,
+    compact: bool,
+    mini: bool,
+    width: f64,
+) -> serde_json::Value {
+    picker::fit_height(&app, need, compact, mini, width)
 }
 
 #[tauri::command]

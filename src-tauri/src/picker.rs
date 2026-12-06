@@ -19,7 +19,21 @@ static PREVIEW_UNTIL: AtomicU64 = AtomicU64::new(0);
 /// 浮层宽度 / 初始高度（CSS px）。高度由 picker.js 量测内容后经 picker_fit 命令收紧，
 /// 这里只给一个足够大的初值：原来写死 470，5 我方 + 9 替补实测约 600，首帧必被裁。
 const PICKER_W_CSS: f64 = 320.0;
+/// 迷你档宽度：低分辨率/高 DPI 下可用高度装不下整表时，只留头像 + 胜率（两列）。
+/// 320 CSS px 在 1024 宽的屏上要吃掉 31% 的画面，收窄到 152 只剩 15%。
+const PICKER_W_MINI: f64 = 152.0;
 const PICKER_H_INIT: f64 = 640.0;
+
+/// 当前生效的浮层宽度（CSS px）。picker_fit 切到迷你档后，show_and_place / fit_height
+/// 都必须用这个值 —— 否则每 350ms 一轮的轮询会拿 320 把刚切窄的窗口覆盖回去。
+fn width_css() -> &'static Mutex<f64> {
+    static W: OnceLock<Mutex<f64>> = OnceLock::new();
+    W.get_or_init(|| Mutex::new(PICKER_W_CSS))
+}
+
+fn current_width() -> f64 {
+    *width_css().lock().unwrap()
+}
 
 /// 一行展示数据（我方 / 敌方 / 替补席共用）
 #[derive(Debug, Clone, Serialize, Default)]
@@ -329,7 +343,7 @@ fn show_and_place(app: &tauri::AppHandle) {
         return;
     };
     let dpr = w.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
-    let ww = (PICKER_W_CSS * dpr).round() as i32;
+    let ww = (current_width() * dpr).round() as i32;
     let (mut x, mut y) = (40, 120);
     if let Some((cx, cy, cw, _ch)) = crate::capture::client_rect() {
         let (sw, _sh) = crate::capture::screen_size();
@@ -351,12 +365,21 @@ fn show_and_place(app: &tauri::AppHandle) {
 }
 
 /// 选人浮层按内容实测高度自适配：页面布局完成后把需要的高度报过来，
-/// 这里换算成物理像素 set_size。内容超过屏幕可用高度时返回 compact=true，
-/// 让前端切紧凑排版再量一次（压缩行距而不是裁掉行）。
+/// 这里换算成物理像素 set_size。装不下时按两档降级：
+///   1) compact：压缩行距/字号（320 宽不变），先保住「名字 + 胜率」；
+///   2) mini：仍装不下（低分辨率 + 高 DPI，或双方 10 人 + 9 替补）就只留
+///      头像 + 胜率，两列排，宽度收到 152 —— 内容高度砍掉一半还多。
+/// 宽度由 Rust 决定并记住（current_width），前端只按返回值重排。
 /// 与 gear_fit 同一套路，只依赖 invoke，不依赖 window.__TAURI__.webviewWindow / dpi。
-pub fn fit_height(app: &tauri::AppHandle, need: f64, compact: bool) -> serde_json::Value {
+pub fn fit_height(
+    app: &tauri::AppHandle,
+    need: f64,
+    compact: bool,
+    mini: bool,
+    width: f64,
+) -> serde_json::Value {
     let Some(w) = app.get_webview_window("picker") else {
-        return serde_json::json!({ "compact": false, "h": need, "max": need });
+        return serde_json::json!({ "compact": false, "mini": false, "h": need, "max": need, "w": width });
     };
     let dpr = w.scale_factor().unwrap_or(1.0).clamp(0.5, 4.0);
     let (_, sh) = crate::capture::screen_size();
@@ -364,12 +387,34 @@ pub fn fit_height(app: &tauri::AppHandle, need: f64, compact: bool) -> serde_jso
     // outer_position / screen_size 都是物理像素，换回 CSS px，底部留 12px 余量
     let max_h = ((sh as f64 - y) / dpr - 12.0).max(200.0);
     let need_compact = need > max_h && !compact;
-    let h = need.min(max_h).max(200.0);
+    // 切迷你档的两种情形（紧凑排版已经试过之后才判断）：
+    //  1) 压到紧凑档仍装不下（留 2px 容差）；
+    //  2) 屏太矮（可用高度 < 520 CSS px）：1024×576@100% 的可用高度只有 500，
+    //     整表压到 494 只剩 6px 余量，任何一行多出来就被裁 —— 不如直接上迷你档，
+    //     同时把 320 的宽度让回给画面。错误提示只有两行文字，不参与这条。
+    const MINI_MAX_H: f64 = 520.0;
+    let need_mini = compact
+        && !mini
+        && (need > max_h - 2.0 || (max_h < MINI_MAX_H && need > 300.0));
+    // 首次切迷你档时页面还没收到新宽度（它上报的是当前宽度），所以这一轮直接给
+    // PICKER_W_MINI；之后用页面传上来的宽度做钳制，别把宽度越改越乱
+    let want_w = if need_mini {
+        PICKER_W_MINI
+    } else if mini {
+        width.clamp(120.0, PICKER_W_CSS)
+    } else {
+        PICKER_W_CSS
+    };
+    // 切档这一轮不要把高度钳到 max_h 之外：下一帧前端会用新排版重新量一次
+    let h = if need_mini { need } else { need.min(max_h).max(200.0) };
     let _ = w.set_size(tauri::PhysicalSize::new(
-        (PICKER_W_CSS * dpr).round() as u32,
+        (want_w * dpr).round() as u32,
         (h * dpr).round() as u32,
     ));
-    serde_json::json!({ "compact": need_compact, "h": h, "max": max_h })
+    if let Ok(mut g) = width_css().lock() {
+        *g = want_w;
+    }
+    serde_json::json!({ "compact": need_compact, "mini": need_mini, "h": h, "max": max_h, "w": want_w })
 }
 
 /// 浮层窗口：透明、置顶、不拦鼠标（只用来"看"，不影响点选）

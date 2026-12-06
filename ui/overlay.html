@@ -209,16 +209,19 @@
   #gear .it i.hi{color:#ff6b4a;opacity:1;}
   #gear .it i.lo{color:#57c06a;opacity:1;}
 
-  /* 选人界面：每个英雄一行的胜率标签，按行号绝对定位对齐游戏里的名字 */
+  /* 选人界面：每个英雄一行的胜率标签，按行号绝对定位对齐游戏里的名字。
+     字号/内边距跟着 --hz-scale 走（overlay.js 按 game scale 写入）：游戏 UI 在
+     1024×576 上只有 1080p 的 0.53 倍、4K 上是 2 倍，固定 12.5px 在 4K 上小到看不清、
+     在低分辨率上又会顶满 160px 的窗口。下限 0.85 是「再小就读不动」的底线。 */
   #heroes{display:none;position:absolute;inset:0;}
   .hz{
     position:absolute;left:0;
-    display:flex;align-items:center;gap:7px;
-    padding:2px 9px 2px 8px;
+    display:flex;align-items:center;gap:calc(7px * var(--hz-scale, 1));
+    padding:calc(2px * var(--hz-scale, 1)) calc(9px * var(--hz-scale, 1)) calc(2px * var(--hz-scale, 1)) calc(8px * var(--hz-scale, 1));
     background:linear-gradient(90deg,rgba(16,12,9,.94),rgba(16,12,9,.66));
-    border-left:2.5px solid var(--mustard);
+    border-left:calc(2.5px * var(--hz-scale, 1)) solid var(--mustard);
     color:#f3e9d3;
-    font-size:12.5px;font-weight:700;letter-spacing:.02em;
+    font-size:calc(12.5px * var(--hz-scale, 1));font-weight:700;letter-spacing:.02em;
     white-space:nowrap;
     box-shadow:2px 2px 0 rgba(0,0,0,.5);
     animation:pop .3s var(--pop) both;
@@ -226,10 +229,10 @@
   @keyframes pop{0%{opacity:0;transform:translateY(-50%) translateX(-8px);}100%{opacity:1;transform:translateY(-50%);}}
   .hz b{
     font-family:"Bahnschrift","DIN Condensed",Impact,sans-serif;
-    font-size:14px;font-weight:800;color:#f0c14b;letter-spacing:0;
+    font-size:calc(14px * var(--hz-scale, 1));font-weight:800;color:#f0c14b;letter-spacing:0;
   }
   .hz b.low{color:#e07a5f;}
-  .hz i{font-style:normal;font-size:9px;line-height:1;padding:1px 3px;border:1px solid rgba(240,193,75,.45);color:rgba(240,193,75,.9);}
+  .hz i{font-style:normal;font-size:calc(9px * var(--hz-scale, 1));line-height:1;padding:1px 3px;border:1px solid rgba(240,193,75,.45);color:rgba(240,193,75,.9);}
 </style>
 </head>
 <body>
