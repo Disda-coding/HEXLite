@@ -1708,7 +1708,9 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
                         let m = enc.score(&r.logp, r.classes, CTC_MIN_LL);
                         ctc_ms_total += t0.elapsed().as_secs_f64() * 1000.0;
                         m
-                    });
+                    })
+                    // 乱图硬凑出来的高分不算：逐字解码出来的字必须都能在符文名里找到
+                    .filter(|c| ctc_supported(&text, cat.augments.get(c.augment_index).map(|a| a.name.as_str()).unwrap_or("")));
                     // CTC 的 margin 决定保底：margin 越大，越不该让逐字解码的 OCR 概率否决它
                     let ctc_margin = ctc_hit.as_ref().map(|c| c.margin).unwrap_or(0.0);
                     let (m, via_ctc) = match (ctc_hit, fuzzy) {
@@ -1752,6 +1754,7 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         if ctc_ms_total > 0.0 {
             log::debug!("CTC 打分 {}ms", ctc_ms_total as i64);
         }
+        dedupe_frame(&mut obs, &mut raws);
         // 整排都在念装备名 = 装备选择界面：这一轮根本不是符文，按「没确认出符文」记账并收窗。
         if item_like >= 2 {
             log::info!("检测到装备选择界面（{} 个槽位读到装备名），不按符文推荐", item_like);
@@ -1788,18 +1791,25 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
                 todo.truncate(budget);
                 for i in todo {
                     let Some((cx, cy)) = cs.get(i).copied() else { continue };
-                    if let Some((m, text, floor)) = reread_shifted(state, &cat, s, cx, cy, fw, fh) {
-                        log::info!("槽{} 原位没读出来，换位重读命中「{}」{:.0} 分", i, text, m.score);
-                        if i < raws.len() {
-                            raws[i] = (text, m.score);
-                        }
-                        obs[i] = crate::stability::Observation::with_floor(
-                            Some(m.augment_index),
-                            m.score,
-                            m.ocr_confidence,
-                            floor,
+                    let Some((m, text, floor)) = reread_shifted(state, &cat, s, cx, cy, fw, fh) else { continue };
+                    // 同一轮不可能出现两个相同的符文：别的槽位已经认出的，这个槽位不许再认成它
+                    if (0..obs.len()).any(|j| j != i && obs[j].augment_index == Some(m.augment_index)) {
+                        log::info!(
+                            "槽{} 换位重读「{}」{:.0} 分，但与别的槽位认成了同一个符文，作废",
+                            i, text, m.score
                         );
+                        continue;
                     }
+                    log::info!("槽{} 原位没读出来，换位重读命中「{}」{:.0} 分", i, text, m.score);
+                    if i < raws.len() {
+                        raws[i] = (text, m.score);
+                    }
+                    obs[i] = crate::stability::Observation::with_floor(
+                        Some(m.augment_index),
+                        m.score,
+                        m.ocr_confidence,
+                        floor,
+                    );
                 }
             }
         }
@@ -1836,10 +1846,11 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         min_frames: if force || fresh { 1 } else { s.confirm_min_frames.clamp(1, 8) },
         ..Default::default()
     };
-    let outcome = {
+    let mut outcome = {
         let mut e = state.engine.lock().unwrap();
         e.tracker.observe(&obs, &cfg)
     };
+    dedupe_outcome(&mut outcome);
     let slots = outcome.slots.clone();
     let matched = outcome.confirmed;
     {
@@ -2454,7 +2465,8 @@ fn reread_shifted(
             .ctc
             .lock()
             .ok()
-            .and_then(|g| g.as_ref().and_then(|(enc, _)| enc.score(&r.logp, r.classes, CTC_MIN_LL)));
+            .and_then(|g| g.as_ref().and_then(|(enc, _)| enc.score(&r.logp, r.classes, CTC_MIN_LL)))
+            .filter(|c| ctc_supported(&text, cat.augments.get(c.augment_index).map(|a| a.name.as_str()).unwrap_or("")));
         let ctc_margin = ctc_m.as_ref().map(|c| c.margin).unwrap_or(0.0);
         let ctc_m = ctc_m.map(|c| to_match_result(c, &text, r.confidence));
         let fuzzy = if plausible_text(&text) { match_augment(&text, r.confidence, cat, s.match_cutoff) } else { None };
@@ -2738,6 +2750,96 @@ const CTC_MIN_LL: f32 = -12.0;
 ///
 /// 保守取值：margin≥10 → 0.75（明显高于 0.62 门槛），margin≥5 → 0.66（刚过门槛）。
 /// 模糊匹配路径不给保底 —— 它的分数来自字符串相似度，没有 margin 这种独立证据。
+/// CTC 的命中要不要信：逐字解码出来的字必须能在符文名里找到。
+///
+/// CTC 的分数只看「第一名比第二名高多少」，不看这张图到底像不像文字。战斗画面的
+/// 乱图（计分板、击杀播报）经常整张图只偏向某一个短名字，于是拿到 99 分：
+/// 2026-12-08 21:07 实测「」84 分、「AKL」99 分两个槽位同时「确认」，浮层弹出一组
+/// 根本不存在的符文。逐字解码和 CTC 用的是同一份概率矩阵，真卡名两者一定对得上
+/// （裁掉半个字时解码是符文名的一部分）；对不上就是乱图硬凑。
+///
+/// 允许 3 个字以上的解码里带 1 个错字：真卡名偶尔会被 OCR 多认一个笔画。
+fn ctc_supported(text: &str, label: &str) -> bool {
+    let t = crate::catalog::normalize(text);
+    if t.is_empty() {
+        return false;
+    }
+    let l = crate::catalog::normalize(label);
+    if l.is_empty() {
+        return false;
+    }
+    let mut ok = 0usize;
+    let mut bad = 0usize;
+    for c in t.chars() {
+        if l.contains(c) {
+            ok += 1;
+        } else {
+            bad += 1;
+        }
+    }
+    ok >= 1 && (bad == 0 || (ok >= 2 && bad == 1))
+}
+
+/// 同一轮三选一不可能出现两个相同的符文。一帧里两个槽位认成了同一个，
+/// 说明至少有一个是乱图硬凑的：只留单帧可信度高的那个，其余作废。
+fn dedupe_frame(obs: &mut [crate::stability::Observation], raws: &mut [(String, f64)]) {
+    for i in 0..obs.len() {
+        let Some(ai) = obs[i].augment_index else { continue };
+        for j in (i + 1)..obs.len() {
+            if obs[j].augment_index != Some(ai) {
+                continue;
+            }
+            let drop = if obs[j].confidence > obs[i].confidence { i } else { j };
+            let keep = if drop == i { j } else { i };
+            log::info!(
+                "槽{} 与槽{} 认成了同一个符文（可信 {:.0}% / {:.0}%），去掉较低的那个",
+                i,
+                j,
+                obs[i].confidence * 100.0,
+                obs[j].confidence * 100.0
+            );
+            obs[drop] = crate::stability::Observation::none();
+            if let Some(r) = raws.get_mut(drop) {
+                r.1 = 0.0;
+            }
+            let _ = keep;
+            break;
+        }
+    }
+}
+
+/// 多帧累计结果里的重复：各槽位的旧结果可能来自不同的帧，合在一起也会撞名。
+/// 同样只留累计置信度高的那个。
+fn dedupe_outcome(o: &mut crate::stability::ConfirmOutcome) {
+    for i in 0..o.slots.len() {
+        let Some(ai) = o.slots[i] else { continue };
+        for j in (i + 1)..o.slots.len() {
+            if o.slots[j] != Some(ai) {
+                continue;
+            }
+            let ci = o.confirmation.get(i).copied().unwrap_or(0.0);
+            let cj = o.confirmation.get(j).copied().unwrap_or(0.0);
+            let drop = if cj > ci { i } else { j };
+            o.slots[drop] = None;
+            if let Some(c) = o.confirmation.get_mut(drop) {
+                *c = 0.0;
+            }
+            log::info!("累计结果里槽{} 与槽{} 是同一个符文，去掉槽{}", i, j, drop);
+        }
+    }
+    o.confirmed = o.slots.iter().filter(|s| s.is_some()).count();
+    o.payload_confidence = o
+        .slots
+        .iter()
+        .zip(o.confirmation.iter())
+        .filter(|(s, _)| s.is_some())
+        .map(|(_, c)| *c)
+        .fold(f64::INFINITY, f64::min);
+    if !o.payload_confidence.is_finite() {
+        o.payload_confidence = 0.0;
+    }
+}
+
 fn ctc_confidence_floor(via_ctc: bool, margin: f32) -> f64 {
     if !via_ctc {
         return 0.0;
@@ -3234,6 +3336,46 @@ mod tests {
         let single_ok = enough && conf >= SINGLE_SLOT_MIN_CONFIDENCE;
         let partial_base = enough && !gate_passes && !single_ok && conf >= PARTIAL_SLOT_MIN_CONFIDENCE;
         assert!(!gate_passes && !single_ok && !partial_base, "单槽不得通过任何上屏路径");
+    }
+
+    /// 2026-12-08 21:07 现场：「」84 分 + 「AKL」99 分两个槽位在战斗画面同时「确认」。
+    #[test]
+    fn ctc_hit_needs_decoded_text_to_back_it_up() {
+        let label = "大力";
+        assert!(ctc_supported("大力", label));
+        assert!(ctc_supported("大", label), "裁掉半个字仍是真卡名");
+        assert!(ctc_supported("大力子", label), "3 个字里带 1 个错字");
+        assert!(!ctc_supported("", label), "空解码 = 乱图");
+        assert!(!ctc_supported("AKL", label));
+        assert!(!ctc_supported("X大", label), "2 个字里 1 个对不上");
+        assert!(!ctc_supported("大人子", label));
+    }
+
+    #[test]
+    fn same_augment_twice_in_one_frame_keeps_only_the_better_slot() {
+        use crate::stability::Observation;
+        let mut obs = [Observation::new(Some(5), 99.0, 0.9), Observation::none(), Observation::new(Some(5), 84.0, 0.8)];
+        let mut raws = vec![("a".to_string(), 99.0), ("".to_string(), 0.0), ("b".to_string(), 84.0)];
+        dedupe_frame(&mut obs, &mut raws);
+        assert_eq!(obs[0].augment_index, Some(5));
+        assert_eq!(obs[2].augment_index, None, "两个槽位认成同一个符文时去掉较低的那个");
+        assert_eq!(raws[2].1, 0.0);
+    }
+
+    #[test]
+    fn duplicated_slots_in_accumulated_result_are_removed() {
+        use crate::stability::ConfirmOutcome;
+        let mut o = ConfirmOutcome {
+            slots: vec![Some(3), Some(7), Some(3)],
+            confirmation: vec![0.7, 0.9, 0.95],
+            payload_confidence: 0.7,
+            confirmed: 3,
+            ..Default::default()
+        };
+        dedupe_outcome(&mut o);
+        assert_eq!(o.slots, vec![None, Some(7), Some(3)]);
+        assert_eq!(o.confirmed, 2);
+        assert!((o.payload_confidence - 0.9).abs() < 1e-9, "最弱链路要重算");
     }
 
     #[test]
