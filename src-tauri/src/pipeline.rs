@@ -728,10 +728,20 @@ fn gate_centers(n: usize) -> Vec<f32> {
     gate_layout(n, 2560, 1440)
 }
 
+/// 一个采样列里金像素占到多少就算「竖线」而不是文字。
+///
+/// 卡名是文字：一个列上最多是一两笔竖画，实测 43 个采样行里最多 12 行（28%）。
+/// 卡片左右边框是贯穿整张卡的竖线：43/43 行全是金色；鼠标悬停时边框发光，
+/// 宽度从 25px 涨到 53~135px，发光内部过渡带的列也有 22~30 行（51%~70%）
+/// （2026-12-08 实测 4 卡局，悬停发光让 8 条边框全被数成「卡缝里多出来的
+/// 卡名簇」，4 卡布局判定被否掉）。门槛取 50%：文字 28% 与发光过渡带 51% 之间。
+const TITLE_SOLID_COL_FRAC: f64 = 0.5;
+
 /// 卡名行整条里的「金色文字簇」：返回 (簇中心的 x, 金像素数)。
 ///
 /// 卡名是整行里唯一成片的金色文字，且**居中写在卡片上**，所以簇中心 ≈ 卡中心。
 /// 只统计客户区两侧各 9% 以外：左右边缘是 HUD（队友头像、装备栏），那里也有金色。
+/// 每个采样行都是金色的列是卡片边框（竖线），不算文字。
 fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
     let (w, h) = (img.width as i32, img.height as i32);
     if w < 200 || h < 8 {
@@ -741,7 +751,9 @@ fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
     let x_hi = (((w as f64) * 0.91) as i32).min(w);
     let mut cols = vec![0usize; w as usize];
     let mut y = 0;
+    let mut rows = 0usize;
     while y < h {
+        rows += 1;
         let row = (y * w) as usize * 3;
         for x in x_lo..x_hi {
             let i = row + x as usize * 3;
@@ -752,6 +764,13 @@ fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
             }
         }
         y += 2;
+    }
+    // 竖线（卡片边框 / 发光）不是文字：整列清零，后面也不会把它凑成簇。
+    let solid = ((rows as f64) * TITLE_SOLID_COL_FRAC).ceil() as usize;
+    for c in cols.iter_mut() {
+        if *c >= solid {
+            *c = 0;
+        }
     }
     let min_col = ((h / 24).max(1)) as usize;
     let gap = (((w as f64) * 0.0235) as usize).max(20);
@@ -3598,6 +3617,28 @@ mod tests {
         }
         let m = match_card_layout(&cl, 2560, 1440);
         assert_eq!(m.map(|(n, _)| n), Some(3), "{cl:?}");
+    }
+
+    /// 2026-12-08 现场：4 卡局、鼠标悬停在卡上。悬停让 8 条卡片边框全部发金光，
+    /// 原来被数成「卡缝里多出来的卡名簇」→ 4 卡布局被否 → 退回 3 个写死矩形 →
+    /// 整轮读乱字、只确认 1 个 → 不上屏。边框是竖线（每个采样行都金），不是文字。
+    #[test]
+    fn real_four_card_strip_with_hover_matches_layout() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/offer_strip_4cards_hover_2560x200.png");
+        let img = image::ImageReader::open(&p).expect("夹具应存在").decode().expect("解码失败").to_rgb8();
+        let (w, h) = img.dimensions();
+        assert_eq!((w, h), (2560, 200));
+        let raw = img.into_raw();
+        let (y0, sh) = (26usize, 85usize);
+        let strip = RgbImage { width: w, height: sh as u32, data: raw[(y0 * w as usize * 3)..((y0 + sh) * w as usize * 3)].to_vec() };
+        let cl = title_clusters(&strip);
+        assert_eq!(cl.len(), 4, "悬停发光的边框不该被数成卡名：{cl:?}");
+        for (x, _) in &cl {
+            assert!(*x > 450 && *x < 2100, "卡名簇应在四张卡上：{cl:?}");
+        }
+        let m = match_card_layout(&cl, 2560, 1440);
+        assert_eq!(m.map(|(n, _)| n), Some(4), "{cl:?}");
     }
 
     #[test]
