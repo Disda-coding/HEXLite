@@ -1285,17 +1285,32 @@ fn in_aram_game() -> bool {
     m == "大乱斗" || m == "极地大乱斗" || m.eq_ignore_ascii_case("KIWI") || m.eq_ignore_ascii_case("ARAM")
 }
 
+/// 上屏硬门槛：至少确认几个海克斯才显示推荐。
+///
+/// 2026-12-08 用户反馈误识别：原来有两条「只认出 1 张也上屏」的兜底
+/// （单槽高置信 0.92 / 单槽 0.75 + 底部「隐藏海克斯」或整名精确命中），
+/// 战斗画面或装备三选一里凑出一个像符文的名字就会弹推荐。
+/// 现在所有路径都必须先过这一条：不到 2 个海克斯一律不上屏。
+const MIN_CONFIRMED_SLOTS: usize = 2;
+
+/// 确认的槽位数够不够上屏。单独抽出来是为了能单测这条硬门槛。
+fn slots_enough(confirmed: usize) -> bool {
+    confirmed >= MIN_CONFIRMED_SLOTS
+}
+
 /// 只认出一个卡名时，必须达到这个置信度才允许上屏。
 /// 实机里中间卡常因动画/遮挡只认出「[T」「[热者」残字，其余卡却能 100% 命中；
 /// 旧规则要求 ≥2 槽确认，导致整轮不提示。
+/// 注意：现在还要先过 [`MIN_CONFIRMED_SLOTS`]，这条只在「≥2 槽但置信被压低」时生效。
 const SINGLE_SLOT_MIN_CONFIDENCE: f64 = 0.92;
 
 /// 底部能看到「隐藏海克斯」提示时（只有选卡界面才有这条提示），
-/// 单张卡的上屏门槛可以降到这个值。
+/// 卡的上屏门槛可以降到这个值。
 ///
 /// 最后一轮常见「只认出一张、其余被选中动效/遮挡糊掉」：那张卡名字是精确命中
 /// 目录的 100 分，但 OCR 概率只有 0.8，置信被压到 0.84 —— 死守 0.92 的结果是
 /// 整轮都不弹窗，用户看到的就是「识别了、但没有悬浮推荐」。
+/// 同样要先过 [`MIN_CONFIRMED_SLOTS`]：底部提示只能证明「在选卡」，不能证明「认对了」。
 const PARTIAL_SLOT_MIN_CONFIDENCE: f64 = 0.75;
 
 fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) -> Option<Recommendation> {
@@ -1845,8 +1860,10 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             .collect();
         e.payload_conf = outcome.payload_confidence;
         e.confirmed_slots = outcome.confirmed;
-        if outcome.confirmed > 0 {
-            // 真的确认出符文了 = 卡还在，这一轮的收窗计数从头开始。
+        // 只有「够上屏的确认数」才算卡还在。只认出 1 个时不再清零 —— 否则单槽误识别
+        // 会让收窗计数每轮归零，浮层永远收不掉（真正的卡还在时底部「隐藏海克斯」
+        // 提示会让 hide_hint_misses 保持 0，不会误收）。
+        if outcome.confirmed >= MIN_CONFIRMED_SLOTS {
             e.miss_count = 0;
             e.hide_hint_misses = 0;
         }
@@ -1860,26 +1877,38 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         cfg.min_frames
     );
 
-    // 常规门槛：≥2 槽确认；高置信单槽兜底：只认出一张也上屏，其余标「未识别」。
-    let gate_passes = outcome.gate_passes(&cfg);
-    let single_ok = outcome.confirmed >= 1 && outcome.payload_confidence >= SINGLE_SLOT_MIN_CONFIDENCE;
-    // 第三条路：只认出一张、置信被 OCR 概率压到 0.8 左右时的兜底。
+    // 硬门槛：至少确认 MIN_CONFIRMED_SLOTS（2）个海克斯才显示推荐。
+    // 2026-12-08 用户反馈误识别 —— 原来两条「认出 1 张也上屏」的兜底会在战斗画面 /
+    // 装备三选一里凑出一个像符文的名字就弹推荐。下面所有路径都必须先过这一条。
+    let enough_slots = slots_enough(outcome.confirmed);
+    // 常规门槛：≥2 槽确认，且最弱槽位也过了置信门槛。
+    let gate_passes = enough_slots && outcome.gate_passes(&cfg);
+    // 高置信兜底：槽位够、但最弱置信被 OCR 概率压到门槛以下时，靠高置信放行。
+    let single_ok = enough_slots && outcome.payload_confidence >= SINGLE_SLOT_MIN_CONFIDENCE;
+    // 第三条路：槽位够、置信被 OCR 概率压到 0.8 左右时的兜底。
     // 需要一条「这确实是在选卡」的旁证，二选一：
     //   a) 底部 OCR 到「隐藏海克斯」——这条提示只有选卡界面才有；
-    //   b) 那张卡的名字与目录里某条**整名精确相同**（匹配分 100）且检测器给的是
+    //   b) 其中一张卡的名字与目录里某条**整名精确相同**（匹配分 100）且检测器给的是
     //      3~4 张成排的卡位 —— 战斗噪声凑不出一个完整符文名。
-    // 名字已经精确命中，概率低只是字形糊，不该因此整轮不弹窗。
+    // 注意：旁证只能证明「在选卡」，证明不了「认对了」，所以仍要求 ≥2 槽。
     let exact_single = (0..slots.len())
         .any(|i| slots[i].is_some() && raws.get(i).map(|r| r.1 >= 99.0).unwrap_or(false));
-    let partial_base = !gate_passes
+    let partial_base = enough_slots
+        && !gate_passes
         && !single_ok
-        && outcome.confirmed >= 1
         && outcome.payload_confidence >= PARTIAL_SLOT_MIN_CONFIDENCE;
     // 精确整名 + 成排卡位已经够硬，这时不必再花一次底部 OCR
     let exact_row = partial_base && exact_single && crops.len() >= 3;
     let hint_seen = partial_base && !exact_row && offer_hint_gate(state, false);
     let partial_ok = exact_row || hint_seen;
     if !gate_passes && !single_ok && !partial_ok {
+        if outcome.confirmed > 0 && !enough_slots {
+            log::info!(
+                "只确认 {} 个海克斯，未达 {} 个上屏门槛：本轮不显示推荐（保留上次结果）",
+                outcome.confirmed,
+                MIN_CONFIRMED_SLOTS
+            );
+        }
         let weak = {
             let mut e = state.engine.lock().unwrap();
             e.weak_count = e.weak_count.saturating_add(1);
@@ -1909,8 +1938,8 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     }
     if partial_ok {
         log::info!(
-            "{}：只确认 {} 张、最弱 {:.0}%（不到单槽 {:.0}%）也上屏，其余标未识别",
-            if exact_row { "单张整名精确命中" } else { "底部「隐藏海克斯」在场" },
+            "{}：确认 {} 张、最弱 {:.0}%（不到高置信 {:.0}%）也上屏，其余标未识别",
+            if exact_row { "整名精确命中" } else { "底部「隐藏海克斯」在场" },
             outcome.confirmed,
             outcome.payload_confidence * 100.0,
             SINGLE_SLOT_MIN_CONFIDENCE * 100.0
@@ -2009,7 +2038,7 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         "确认 {}/{}{} · 置信 {:.0}% · OCR {:.0}ms · 第 {} 轮",
         matched,
         slots.len().max(crops.len()),
-        if single_ok && !outcome.gate_passes(&cfg) { " · 单槽高置信" } else { "" },
+        if single_ok && !outcome.gate_passes(&cfg) { " · 高置信兜底" } else { "" },
         outcome.payload_confidence * 100.0,
         ocr_ms,
         round
@@ -3166,6 +3195,27 @@ fn chrono_now() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 误识别防护：认出 0 或 1 个海克斯时，任何路径都不许上屏。
+    /// （原来 single_ok / partial_ok 两条兜底只要 1 个就弹推荐）
+    #[test]
+    fn fewer_than_two_slots_never_reach_the_overlay() {
+        assert!(!slots_enough(0));
+        assert!(!slots_enough(1));
+        assert!(slots_enough(2));
+        assert!(slots_enough(3));
+        assert!(slots_enough(4));
+        assert_eq!(MIN_CONFIRMED_SLOTS, 2);
+
+        // 逐条路径复核：confirmed=1 时四条路都必须是 false
+        let confirmed = 1usize;
+        let conf = 1.0f64; // 就算置信满分也不行
+        let enough = slots_enough(confirmed);
+        let gate_passes = enough && confirmed >= 2 && conf >= 0.62;
+        let single_ok = enough && conf >= SINGLE_SLOT_MIN_CONFIDENCE;
+        let partial_base = enough && !gate_passes && !single_ok && conf >= PARTIAL_SLOT_MIN_CONFIDENCE;
+        assert!(!gate_passes && !single_ok && !partial_base, "单槽不得通过任何上屏路径");
+    }
 
     #[test]
     fn item_names_are_rejected_but_real_augments_survive() {
