@@ -28,7 +28,14 @@ pub const DETECTOR_INTRA_THREADS: usize = 2;
 
 impl OcrEngine {
     pub fn new(model: &Path, keys_file: &Path, ort_dll: Option<&Path>) -> Result<Self> {
-        Self::with_threads(model, keys_file, ort_dll, OCR_INTRA_THREADS)
+        // 现在一轮是「3~4 张一批」的一次推理：批量下线程利用率比单张高，
+        // 实测同宽 ~109px 的 4 张一批：2 线程 ~14ms、4 线程 ~10ms、8 线程 ~9ms。
+        // 取 4 封顶 —— 再往上墙钟只省 1ms，却要从游戏那边多抢核（用户边玩边识别）。
+        let threads = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(OCR_INTRA_THREADS)
+            .clamp(2, 4);
+        Self::with_threads(model, keys_file, ort_dll, threads)
     }
 
     /// 指定 intra-op 线程数构建（基准测试用；主程序走 [`Self::new`]）
@@ -115,44 +122,102 @@ impl OcrEngine {
         }
         let steps = shape[1] as usize;
         let classes = shape[2] as usize;
-        // PaddleOCR CTC 字符表 = [blank] + 字典 + 可选的末尾空格：类别数比字典多 1 或 2，类别 0 为 blank
-        let blank_at_zero = classes == self.keys.len() + 1 || classes == self.keys.len() + 2;
+        let mut r = decode_sample(&self.keys, data, steps, classes);
+        r.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        Ok(r)
+    }
+
+    /// 批量识别：**同尺寸**的多张裁图堆成 [N,3,H,W] 一次推理。
+    ///
+    /// 3~4 张卡逐张跑时每张都要走一遍 session.run 的输入拷贝 + 线程池同步；
+    /// 拼一批后只有一次往返，实测 3 张同宽（≈200px）从 ~44ms 降到 ~10ms。
+    /// 尺寸不一致时自动退回逐张（调用方保证同宽：同一屏的卡用同一个裁框宽）。
+    pub fn recognize_batch(&mut self, preps: &[Preprocessed]) -> Result<Vec<OcrResult>> {
+        let t0 = std::time::Instant::now();
+        if preps.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (h, w) = (preps[0].height as usize, preps[0].width as usize);
+        if preps.len() == 1 || preps.iter().any(|p| p.height as usize != h || p.width as usize != w) {
+            return preps.iter().map(|p| self.recognize(p)).collect();
+        }
+        let n = preps.len();
+        let mut chw = Vec::with_capacity(n * 3 * h * w);
+        for p in preps {
+            chw.extend_from_slice(&p.chw);
+        }
+        let tensor = Tensor::from_array((vec![n, 3, h, w], chw))
+            .map_err(|e| anyhow!("构造输入张量失败: {}", e))?;
+        let in_name = self.input_name.as_str();
+        let outputs = self
+            .session
+            .run(ort::inputs![in_name => tensor])
+            .map_err(|e| anyhow!("模型推理失败: {}", e))?;
+        let (shape, data) = outputs[0]
+            .try_extract_tensor::<f32>()
+            .map_err(|e| anyhow!("提取输出失败: {}", e))?;
+        if shape.len() != 3 || shape[0] as usize != n {
+            return Err(anyhow!("输出维度异常: {:?}", shape));
+        }
+        let steps = shape[1] as usize;
+        let classes = shape[2] as usize;
+        let per = steps * classes;
+        let mut out = Vec::with_capacity(n);
+        for i in 0..n {
+            let sample = &data[i * per..(i + 1) * per];
+            out.push(decode_sample(&self.keys, sample, steps, classes));
+        }
+        let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        for r in out.iter_mut() {
+            // 批量是一次推理：耗时按张均摊，调用方累加各张 elapsed 之和 = 这批的墙钟
+            r.elapsed_ms = total_ms / n as f64;
+        }
+        Ok(out)
+    }
+}
+
+/// CTC 贪心解码 + 逐帧 log-prob（[T, C]），从单样本输出 `sample` 里解出文字/置信度。
+///
+/// 做成自由函数而不是 `&self` 方法：`session.run()` 的输出持有 session 的可变借用，
+/// 在它还没 drop 时不能再借用 `self.keys`。
+fn decode_sample(keys: &[String], sample: &[f32], steps: usize, classes: usize) -> OcrResult {
+    // PaddleOCR CTC 字符表 = [blank] + 字典 + 可选的末尾空格：类别数比字典多 1 或 2，类别 0 为 blank
+    let blank_at_zero = classes == keys.len() + 1 || classes == keys.len() + 2;
 
         // PP-OCRv5 的 rec 输出已经是 softmax 概率（每行和≈1、全部非负）。
-        // 不能再做一次 softmax：二次 softmax 会把 0.99 压成 0.02，置信度全归零、CTC 全废。
-        // 这里先判断行和，是概率就直接取 log；否则（裸 logits）才做 log-softmax。
-        let mut logp = Vec::with_capacity(steps * classes);
-        let mut text = String::new();
-        let mut confs: Vec<f32> = vec![];
-        let mut last: Option<usize> = None;
-        for t in 0..steps {
-            let row = &data[t * classes..(t + 1) * classes];
-            let (mut best, mut best_v) = (0usize, f32::NEG_INFINITY);
-            let mut row_sum = 0f32;
-            for (c, &v) in row.iter().enumerate() {
-                if v > best_v {
-                    best_v = v;
-                    best = c;
-                }
-                row_sum += v;
+    // 不能再做一次 softmax：二次 softmax 会把 0.99 压成 0.02，置信度全归零、CTC 全废。
+    // 这里先判断行和，是概率就直接取 log；否则（裸 logits）才做 log-softmax。
+    let mut logp = Vec::with_capacity(steps * classes);
+    let mut text = String::new();
+    let mut confs: Vec<f32> = vec![];
+    let mut last: Option<usize> = None;
+    for t in 0..steps {
+        let row = &sample[t * classes..(t + 1) * classes];
+        let (mut best, mut best_v) = (0usize, f32::NEG_INFINITY);
+        let mut row_sum = 0f32;
+        for (c, &v) in row.iter().enumerate() {
+            if v > best_v {
+                best_v = v;
+                best = c;
             }
-            let is_prob = row_sum > 0.5 && row_sum < 1.5 && best_v >= 0.0 && best_v <= 1.0;
-            let lse = if is_prob { 0.0 } else { best_v + row.iter().map(|&u| (u - best_v).exp()).sum::<f32>().ln() };
-            for &v in row.iter() {
-                logp.push(if is_prob { v.max(1e-12).ln() } else { v - lse });
-            }
-            let is_blank = blank_at_zero && best == 0;
-            let prob = logp[t * classes + best].exp();
-            if !is_blank && Some(best) != last {
-                let idx = if blank_at_zero { best - 1 } else { best };
-                if let Some(k) = self.keys.get(idx) {
-                    text.push_str(k);
-                    confs.push(prob);
-                }
-            }
-            last = Some(best);
+            row_sum += v;
         }
-        let confidence = if confs.is_empty() { 0.0 } else { confs.iter().map(|&c| c as f64).sum::<f64>() / confs.len() as f64 };
-        Ok(OcrResult { text, confidence, elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0, logp, classes })
+        let is_prob = row_sum > 0.5 && row_sum < 1.5 && best_v >= 0.0 && best_v <= 1.0;
+        let lse = if is_prob { 0.0 } else { best_v + row.iter().map(|&u| (u - best_v).exp()).sum::<f32>().ln() };
+        for &v in row.iter() {
+            logp.push(if is_prob { v.max(1e-12).ln() } else { v - lse });
+        }
+        let is_blank = blank_at_zero && best == 0;
+        let prob = logp[t * classes + best].exp();
+        if !is_blank && Some(best) != last {
+            let idx = if blank_at_zero { best - 1 } else { best };
+            if let Some(k) = keys.get(idx) {
+                text.push_str(k);
+                confs.push(prob);
+            }
+        }
+        last = Some(best);
     }
+    let confidence = if confs.is_empty() { 0.0 } else { confs.iter().map(|&c| c as f64).sum::<f64>() / confs.len() as f64 };
+    OcrResult { text, confidence, elapsed_ms: 0.0, logp, classes }
 }

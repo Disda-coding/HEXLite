@@ -68,12 +68,12 @@ pub struct Engine {
     /// 上一次真正跑过整窗检测器的时间。闸门只是省开销，不能决定「永远不看」，
     /// 所以每隔几秒必须放行一次全量检测作为安全网。
     pub last_detector_at: Option<Instant>,
-    /// 上一次条带闸门的结论（仅在**没有检测器模型**、只能走固定坐标兜底时使用）：
-    /// 闸门结果要缓存 300ms，否则每 150ms 抓一次条带也是白烧。
+    /// 上一次兜底闸门的结论（仅在**没有检测器模型**、只能走卡名行兜底时使用）：
+    /// 结论缓存 120ms（≈ 一个轮询周期），每个 tick 都重探一次，卡名行一出现就能放行。
     pub last_gate_open: bool,
-    /// 没有检测器模型时，闸门在标题条里量到的卡位：(当时的游戏客户区, 各卡中心 x 相对客户区左缘)。
-    /// 固定坐标兜底按它裁，3 卡 / 4 卡都裁得中；量不到就是 None（退回 3 卡写死坐标）。
-    pub fallback_cards: Option<((i32, i32, i32, i32), Vec<i32>)>,
+    /// 没有检测器模型时的兜底探针：闸门抓到并判为「选卡界面」的那条整行宽带 + 量到的卡位。
+    /// 裁剪阶段直接在这张宽带里裁 3~4 张卡名（不再一卡抓一次屏）；闸门判否时为 None。
+    pub fallback_probe: Option<FallbackProbe>,
     /// 左上角出装窗：上一次的几何与内容签名、上次同步时间
     pub gear_geom: Option<(i32, i32, u32, u32)>,
     /// 出装窗高度（CSS px）：由页面实测内容上报，字体/DPI 不同也不会切字
@@ -135,7 +135,7 @@ impl Default for Engine {
             gate_geom: None,
             last_detector_at: None,
             last_gate_open: true,
-            fallback_cards: None,
+            fallback_probe: None,
             gear_geom: None,
             gear_h_css: GEAR_H_CSS,
             gear_scale: 0.0,
@@ -543,6 +543,50 @@ struct Crop {
     sig: u64,
 }
 
+/// 兜底探针量到的一张卡：布局中心 + 卡名文字簇的左右缘（客户区 x 像素）。
+#[derive(Clone, Copy, Debug)]
+pub struct FallbackCard {
+    /// 该卡在 3/4 卡布局里的中心 x（与 [`card_centers_px`] 同源）
+    pub cx: i32,
+    /// 量到的卡名簇左缘（含）
+    pub x0: i32,
+    /// 量到的卡名簇右缘（含）
+    pub x1: i32,
+}
+
+/// 没有检测器模型时，闸门一次抓到的「整行宽带」以及从里面量出来的卡位。
+///
+/// 闸门判「是选卡界面」和后面裁卡名用的是**同一张图**：以前闸门先抓一条 85px 的标题条，
+/// 放行后再逐张卡调 `capture_rect`（WGC 每张小图都要等下一帧 ≈ 17ms，3 张就是 50ms），
+/// 现在一次抓一条盖住「标题行 + 上下留白」的宽带（GDI 7~8ms），直接在宽带里切 3~4 块。
+#[derive(Clone)]
+pub struct FallbackProbe {
+    /// 抓取时的游戏客户区（绝对坐标 x, y, w, h）
+    pub rect: (i32, i32, i32, i32),
+    /// 量到的卡位（3 张或 4 张）
+    pub cards: Vec<FallbackCard>,
+    /// 整行宽带在客户区内的 top y
+    pub band_y: i32,
+    /// 整行宽带（宽度 = 客户区宽；x 坐标与客户区一一对应）
+    pub band: RgbImage,
+    /// 标题行（卡名金色文字）的纵向中心，相对宽带 top；裁框以它居中
+    pub title_cy: i32,
+}
+
+/// 卡名文字（暖白/奶油金）的像素判据：够亮、偏暖（红 ≥ 绿、蓝明显低）。
+///
+/// 2026-12-25 实机（2560×1440 海克斯大乱斗）：卡名是 `(240,230,210)` 的奶油白，
+/// 抗锯齿边缘是 `(160,155,140)~(217,209,192)`，卡牌自带呼吸光效还会让亮度上下浮动。
+/// 旧判据 `r>=150 && r-b>=30 && g-b>=12` 只有纯芯像素能过（`r-b` 刚好 =30，压在门槛线上），
+/// 两个字的名字「夺金」按 43 个采样行只剩 200 个金像素 < 门槛 202，整簇被丢 →
+/// 闸门在卡名行里只数到 2 张卡 → 3/4 卡布局对不上 → 整轮拦下：
+/// 用户看到的就是「这一轮一个海克斯都没认出来、推荐浮层不出现」。
+/// 放宽到 `r-b>=20 && g-b>=8` 后「夺金」量到 433（2 倍余量），
+/// 3/4 卡夹具与选人/客户端负样本（bench_*.jpg）上的簇数、布局结论不变。
+fn is_title_gold(r: i32, g: i32, b: i32) -> bool {
+    r >= 140 && r >= g && r - b >= 20 && g - b >= 8
+}
+
 /// 按值接收裁剪图：调用方拿到的 `capture_rect` / `grab_rect_of` 结果都是新图，
 /// 没人再用原值，直接移进来即可。旧版按 `&RgbImage` 接收再 `clone()`，
 /// 每帧多复制 3~4 张 400×72 的图（约 350KB），纯浪费。
@@ -552,14 +596,12 @@ fn analyze(img: RgbImage) -> Crop {
     let mut sq = 0f32;
     let mut gold = 0usize;
     for p in img.data.chunks_exact(3) {
-        let (r, g, b) = (p[0] as f32, p[1] as f32, p[2] as f32);
         let gray = (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) / 1000;
         let gray = gray as f32;
         sum += gray;
         sq += gray * gray;
-        // 金色文字：足够亮、且红绿明显高于蓝
-        let v = r.max(g).max(b);
-        if v >= 150.0 && r >= g && r - b >= 30.0 && g - b >= 12.0 {
+        // 暖白/金色文字：与 title_cluster_spans 同一口径（见 is_title_gold）
+        if is_title_gold(p[0] as i32, p[1] as i32, p[2] as i32) {
             gold += 1;
         }
     }
@@ -712,8 +754,10 @@ fn gate_layout(n: usize, rw: i32, rh: i32) -> Vec<f32> {
     card_centers_px(n, rw.max(1), rh.max(1)).iter().map(|c| *c as f32 / rw.max(1) as f32).collect()
 }
 
-/// 标题条（整行）里「卡名」这种金色文字簇的像素门槛，按 2560×63 的条折算。
-/// 26.23 实测：一条卡名 370~530 个金像素，战斗画面里的零星金点 50~140 个。
+/// 标题条（整行）里「卡名」这种暖白金文字簇的像素门槛，按 2560×63 的条折算。
+/// 26.23 实测（旧金色判据）：一条卡名 370~530 个金像素，战斗画面里的零星金点 50~140 个。
+/// 放宽判据（is_title_gold）后同口径下 4~6 字卡名 700~1100、2 字短名「夺金」433，
+/// 门槛按 2560×63 折算到 85 高约 202，仍有 2 倍余量。
 const TITLE_MIN_MASS_2560: usize = 150;
 /// 卡名簇中心离「按布局算出来的卡中心」最多偏这么多（占客户区宽度）。
 /// 26.23 实测三张卡的簇中心 792 / 1278 / 1769 对布局 789 / 1280 / 1771，只差 1~3px；
@@ -737,12 +781,21 @@ fn gate_centers(n: usize) -> Vec<f32> {
 /// 卡名簇」，4 卡布局判定被否掉）。门槛取 50%：文字 28% 与发光过渡带 51% 之间。
 const TITLE_SOLID_COL_FRAC: f64 = 0.5;
 
-/// 卡名行整条里的「金色文字簇」：返回 (簇中心的 x, 金像素数)。
+/// 只看簇中心、不看左右缘的兼容视图（测试与旧调用方用）；生产路径用 [`title_cluster_spans`]。
+#[cfg(test)]
+fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
+    title_cluster_spans(img).into_iter().map(|(_, _, x, m)| (x, m)).collect()
+}
+
+/// 卡名行整条里的「金色文字簇」：返回 (左缘 x0, 右缘 x1, 簇中心 x, 金像素数)。
 ///
 /// 卡名是整行里唯一成片的金色文字，且**居中写在卡片上**，所以簇中心 ≈ 卡中心。
 /// 只统计客户区两侧各 9% 以外：左右边缘是 HUD（队友头像、装备栏），那里也有金色。
 /// 每个采样行都是金色的列是卡片边框（竖线），不算文字。
-fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
+///
+/// 为什么也要左右缘：裁 OCR 框时按 x0..x1 的宽度自适应收紧（4 字名约 104px，
+/// 比固定 400px 框少一半以上空白，OCR 输入宽度小一半、推理快近一倍，识别也更稳）。
+pub fn title_cluster_spans(img: &RgbImage) -> Vec<(i32, i32, i32, usize)> {
     let (w, h) = (img.width as i32, img.height as i32);
     if w < 200 || h < 8 {
         return Vec::new();
@@ -758,8 +811,8 @@ fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
         for x in x_lo..x_hi {
             let i = row + x as usize * 3;
             let (r, g, b) = (img.data[i] as i32, img.data[i + 1] as i32, img.data[i + 2] as i32);
-            // 与 analyze 的「金色文字」同一口径：够亮、红绿明显高于蓝
-            if r >= 150 && r >= g && r - b >= 30 && g - b >= 12 {
+            // 与 analyze 的卡名文字同一口径（见 is_title_gold）
+            if is_title_gold(r, g, b) {
                 cols[x as usize] += 1;
             }
         }
@@ -809,9 +862,9 @@ fn title_clusters(img: &RgbImage) -> Vec<(i32, usize)> {
     out
 }
 
-fn push_cluster(out: &mut Vec<(i32, usize)>, c: (i32, i32, usize, i64), min_w: i32, min_mass: usize) {
+fn push_cluster(out: &mut Vec<(i32, i32, i32, usize)>, c: (i32, i32, usize, i64), min_w: i32, min_mass: usize) {
     if c.1 - c.0 >= min_w && c.2 >= min_mass && c.2 > 0 {
-        out.push(((c.3 / c.2 as i64) as i32, c.2));
+        out.push((c.0, c.1, (c.3 / c.2 as i64) as i32, c.2));
     }
 }
 
@@ -821,23 +874,39 @@ fn push_cluster(out: &mut Vec<(i32, usize)>, c: (i32, i32, usize, i64), min_w: i
 ///
 /// 返回 (卡数, 各卡中心 x 像素)。中心取「布局中心」，不取簇中心：卡名簇被别的文字
 /// 带偏时（比如卡名右侧有角标）簇中心会偏，而布局是整排居中的，不受单张卡影响。
+#[cfg(test)]
 fn match_card_layout(clusters: &[(i32, usize)], rw: i32, rh: i32) -> Option<(usize, Vec<i32>)> {
+    let spans: Vec<(i32, i32, i32, usize)> = clusters.iter().map(|&(x, m)| (x, x, x, m)).collect();
+    match_card_layout_spans(&spans, rw, rh).map(|(n, centers, _)| (n, centers))
+}
+
+/// 与 [`match_card_layout`] 同一套判据，但同时返回每张卡对上的那个卡名簇的左右缘
+/// （`spans[i]` 对应 `centers[i]`），给兜底裁剪按簇宽自适应收紧用。
+pub fn match_card_layout_spans(
+    spans: &[(i32, i32, i32, usize)],
+    rw: i32,
+    rh: i32,
+) -> Option<(usize, Vec<i32>, Vec<(i32, i32)>)> {
     let tol = (rw as f64) * TITLE_CENTER_TOL;
     let pitch = CARD_PITCH_H * rh as f64;
     for n in [4usize, 3] {
         let centers = card_centers_px(n, rw, rh);
-        let mut used = vec![false; clusters.len()];
+        let mut used = vec![false; spans.len()];
+        let mut picked: Vec<(i32, i32)> = Vec::with_capacity(n);
         let mut ok = true;
         for cx in &centers {
-            let hit = clusters
+            let hit = spans
                 .iter()
                 .enumerate()
                 .filter(|(i, _)| !used[*i])
-                .map(|(i, (x, _))| (i, (*x - cx) as i64))
+                .map(|(i, s)| (i, (s.2 - cx) as i64))
                 .filter(|(_, d)| d.unsigned_abs() as f64 <= tol)
                 .min_by_key(|(_, d)| d.unsigned_abs());
             match hit {
-                Some((i, _)) => used[i] = true,
+                Some((i, _)) => {
+                    used[i] = true;
+                    picked.push((spans[i].0, spans[i].1));
+                }
                 None => {
                     ok = false;
                     break;
@@ -849,70 +918,175 @@ fn match_card_layout(clusters: &[(i32, usize)], rw: i32, rh: i32) -> Option<(usi
             // 只有这几张卡名；计分板 / 商店那种成排金字的画面，总会在卡缝里多出几簇。
             let span_lo = centers[0] as f64 - pitch * 0.5 + tol;
             let span_hi = centers[n - 1] as f64 + pitch * 0.5 - tol;
-            let extra = clusters
+            let extra = spans
                 .iter()
                 .zip(&used)
-                .any(|((x, _), u)| !u && (*x as f64) > span_lo && (*x as f64) < span_hi);
+                .any(|(s, u)| !u && (s.2 as f64) > span_lo && (s.2 as f64) < span_hi);
             if !extra {
-                return Some((n, centers));
+                return Some((n, centers, picked));
             }
         }
     }
     None
 }
 
-/// 没有卡牌检测模型时的闸门：抓**一整条卡名行**，在里面数卡名簇。
+/// 没有卡牌检测模型时的闸门：抓**一整条卡名行宽带**（一次抓图），在里面数卡名簇。
 ///
 /// 为什么不再用「写死 3 个矩形」：海克斯大乱斗第 4 轮起是 4 张卡，4 卡是在 3 卡的
 /// 两边各多伸出一张 —— 写死的 3 个矩形正好一个压在卡缝上、两个各切到半张卡，
-/// OCR 读出来全是单字（23:40 实测「大心」「部」「行」），永远凑不够确认门槛。
-/// 有了模型时检测器自己找卡，所以「之前都可以」；模型文件没了就露出来了。
+/// OCR 读出来全是单字（23:40 实测「大心」「部」「行」）。
 ///
-/// 返回「像不像选卡界面」。像的话顺手把各卡中心记进 `fallback_cards`（裁剪时直接用）。
+/// * 只认「3 卡 / 4 卡等距布局上每张卡都有卡名簇」：对不上就**直接拦下**。
+///   以前对不上会退回像素统计的松闸门（方差 + 金色占比），战斗画面里成片误放行
+///   （24 小时里 24603 轮 OCR 只有 992 轮真命中，其余全是给战斗画面白跑 3~4 次 OCR，
+///   还顺带把「本轮上屏」的时间戳刷成 12~117 秒的假延迟）。
+/// * 放行时把这**一条**宽带留进 `fallback_probe`：后面裁 3~4 张卡名直接从里面切，
+///   不再一卡抓一次屏（WGC 小图每张≈17ms，3 张就是 50ms）。
 fn fallback_gate(state: &Shared, fallback_rect: (i32, i32, i32, i32)) -> bool {
-    let Some((rx, ry, rw, rh)) = capture::game_client_rect().or(Some(fallback_rect)) else { return true };
+    let (rx, ry, rw, rh) = capture::game_client_rect().unwrap_or(fallback_rect);
     if rw < 320 || rh < 240 {
-        return true;
+        state.engine.lock().unwrap().fallback_probe = None;
+        return false;
     }
     let k = rh as f64 / 1080.0;
+    let fs = resolution_scale(rh);
     let (ch, cy) = (((47.0 * k).round() as i32).max(12), (433.0 * k).round() as i32);
     // 与 Settings::augment_rects 同一套口径：y=433×k 起、47×k 高的一整行。
     // 上下各留 8×k：卡名偶尔比基线高出一两像素，多留一点不丢字。
     let pad = (8.0 * k).round() as i32;
     let sy = (cy - pad).max(0);
     let sh = (ch + pad * 2).min(rh - sy);
-    let matched = match capture::capture_rect(rx, ry + sy, rw, sh) {
-        Ok(strip) => {
-            let clusters = title_clusters(&strip);
-            let m = match_card_layout(&clusters, rw, rh);
-            log::debug!(
-                "兜底闸门：卡名簇 {} 个 {:?} → {}",
-                clusters.len(),
-                clusters,
-                m.as_ref().map(|(n, _)| n.to_string()).unwrap_or_else(|| "对不上布局".into())
-            );
-            m
-        }
+    // 宽带 = 标题条 + 上下留白：OCR 裁框（88fs 高）比 85px 的标题条高，
+    // 上面多留半个框高，裁框按标题行（金色质心）居中时才不会被宽带顶部夹住。
+    let (_, fh) = offer_crop_size(rh);
+    let extra_top = fh / 2 + (10.0 * fs).round() as i32;
+    let extra_bot = (10.0 * fs).round() as i32;
+    let by = (sy - extra_top).max(0);
+    let bh = (sh + extra_top + extra_bot).min(rh - by);
+    let band = match capture::capture_rect_band(rx, ry + by, rw, bh) {
+        Ok(b) => b,
         Err(err) => {
-            log::warn!("兜底闸门抓标题条失败: {:#}", err);
-            None
+            log::warn!("兜底闸门抓卡名行宽带失败: {:#}", err);
+            state.engine.lock().unwrap().fallback_probe = None;
+            return false;
         }
     };
+    let title_top = sy - by;
+    // 纯函数量卡位（测试 / 基准直接喂夹具同一入口）
+    let probe = probe_from_band(band, (rx, ry, rw, rh), by, title_top, sh);
     let mut e = state.engine.lock().unwrap();
-    match matched {
-        Some((n, centers)) => {
-            log::info!("兜底闸门：卡名行里数到 {} 张卡，中心 {:?}", n, centers);
-            e.fallback_cards = Some(((rx, ry, rw, rh), centers));
+    match probe {
+        Some(p) => {
+            log::info!(
+                "兜底闸门：卡名行里数到 {} 张卡，中心 {:?}",
+                p.cards.len(),
+                p.cards.iter().map(|c| c.cx).collect::<Vec<_>>()
+            );
+            e.fallback_probe = Some(p);
             true
         }
         None => {
-            e.fallback_cards = None;
-            // 卡名簇对不上布局：退回像素统计的老闸门（裁块方差 + 金色占比）。
-            // 它不知道卡在哪，只回答「像不像」；像的话裁剪仍按 3 卡写死坐标。
-            drop(e);
-            offer_band_gate(state, false)
+            e.fallback_probe = None;
+            false
         }
     }
+}
+
+/// 纯函数版兜底探针：从一条**卡名行宽带**（宽 = 客户区宽）里量出 3 卡 / 4 卡卡位。
+///
+/// 失败返回 None —— 闸门据此直接拦下整轮（不再退回像素统计的松闸门）。
+/// * `rect`：抓取时的游戏客户区（绝对坐标）；
+/// * `band_y`：宽带 top 在客户区内的 y；
+/// * `title_top` / `title_h`：原 85px 标题条（卡名行）在宽带内的 top 与高度。
+pub fn probe_from_band(
+    band: RgbImage,
+    rect: (i32, i32, i32, i32),
+    band_y: i32,
+    title_top: i32,
+    title_h: i32,
+) -> Option<FallbackProbe> {
+    let (_, _, rw, rh) = rect;
+    let strip = grab_rect_of(&band, 0, title_top, rw as u32, title_h as u32).ok()?;
+    let spans = title_cluster_spans(&strip);
+    let matched = match_card_layout_spans(&spans, rw, rh);
+    log::debug!(
+        "兜底闸门：卡名簇 {} 个 {:?} → {}",
+        spans.len(),
+        spans.iter().map(|s| (s.2, s.3)).collect::<Vec<_>>(),
+        matched.as_ref().map(|(n, _, _)| n.to_string()).unwrap_or_else(|| "对不上布局".into())
+    );
+    let (_, centers, picked) = matched?;
+    // 标题行纵向位置：量到的卡名簇里金色像素的质心（描出的字行中心），
+    // 裁框按它居中 —— 实测错位 1px 就能让逐字置信度从 1.00 掉到 0.90。
+    let row_cy = title_row_center(&strip, &picked)?;
+    let cards = centers
+        .iter()
+        .enumerate()
+        .map(|(i, &cx)| {
+            let (x0, x1) = picked[i];
+            FallbackCard { cx, x0, x1 }
+        })
+        .collect();
+    Some(FallbackProbe { rect, cards, band_y, band, title_cy: title_top + row_cy.round() as i32 })
+}
+
+/// 卡名簇范围内的金色像素纵向质心（相对标题条 top，像素）。
+fn title_row_center(strip: &RgbImage, spans: &[(i32, i32)]) -> Option<f32> {
+    let w = strip.width as i32;
+    let h = strip.height as i32;
+    if w <= 0 || h <= 0 || spans.is_empty() {
+        return None;
+    }
+    let mut mass = 0f64;
+    let mut sum_y = 0f64;
+    for y in 0..h {
+        let row = (y * w) as usize * 3;
+        let mut c = 0f64;
+        for &(x0, x1) in spans {
+            for x in x0.max(0)..=x1.min(w - 1) {
+                let i = row + x as usize * 3;
+                let (r, g, b) = (strip.data[i] as i32, strip.data[i + 1] as i32, strip.data[i + 2] as i32);
+                if is_title_gold(r, g, b) {
+                    c += 1.0;
+                }
+            }
+        }
+        mass += c;
+        sum_y += c * y as f64;
+    }
+    if mass < 40.0 {
+        return None;
+    }
+    Some((sum_y / mass) as f32)
+}
+
+/// 从兜底探针的整行宽带里裁出各张卡的卡名（纯内存切片，不再抓屏）。
+///
+/// * 宽：按量到的卡名簇宽度自适应 —— 最宽簇 + 两侧各留 pad，夹在 [200fs, 400fs]；
+///   同一屏所有卡取**同一个宽度**，OCR 才能拼成一批一次推理。旧版固定 400×72 框
+///   （1080p 基准 ×1.333），4 字名只占 104px，剩下 3/4 是卡面背景。
+/// * 高：88fs；纵向以 [`FallbackProbe::title_cy`] 居中。
+///
+/// 返回 (裁图, 该卡中心屏幕坐标)。
+pub fn fallback_crops_from_probe(probe: &FallbackProbe) -> Vec<(RgbImage, (i32, i32))> {
+    let (rx, ry, rw, rh) = probe.rect;
+    let fs = resolution_scale(rh);
+    let (_, fh) = offer_crop_size(rh);
+    let pad = (24.0 * fs).round() as i32;
+    let widest = probe.cards.iter().map(|c| c.x1 - c.x0 + 1).max().unwrap_or(0);
+    let fw = (widest + pad * 2)
+        .clamp((200.0 * fs).round() as i32, (400.0 * fs).round() as i32)
+        .min(rw);
+    let band_h = probe.band.height as i32;
+    let y = (probe.title_cy - fh / 2).clamp(0, (band_h - fh).max(0));
+    let mut out = Vec::with_capacity(probe.cards.len());
+    for c in &probe.cards {
+        let mid = (c.x0 + c.x1 + 1) / 2;
+        let x = (mid - fw / 2).clamp(0, (rw - fw).max(0));
+        let Ok(img) = grab_rect_of(&probe.band, x, y, fw as u32, fh as u32) else { continue };
+        out.push((img, (rx + x + fw / 2, ry + probe.band_y + y + fh / 2)));
+    }
+    out
 }
 
 /// 条带闸门：先在卡牌该出现的位置读几条小带，用纯像素统计判断「像不像选卡界面」。
@@ -1380,8 +1554,8 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         // 而且这些战斗裁块经常满足 looks_like_offer，把 miss_count 清零，
         // 收窗要的「连续 8 轮无卡位」永远凑不齐 —— 「选完还挂很久」就是它。
         //
-        // 闸门本身很便宜（一条 2560×89 横带 + 像素统计 ≈ 18ms），但也没必要每 150ms
-        // 抓一次：结果缓存 300ms，每 4 秒强制放行一次作为安全网（对齐 GATE_FORCE_MS）。
+        // 闸门现在只认「卡名行上数得到 3/4 张卡」（一次 2560×宽 ≈ 7ms 的宽带抓图 + 纯像素统计），
+        // 每个轮询周期重探一次，结论只缓存 120ms；对不上就整轮跳过，不再退回松闸门。
         let now = Instant::now();
         let since = state
             .engine
@@ -1390,13 +1564,14 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             .last_detector_at
             .map(|t| now.duration_since(t))
             .unwrap_or(Duration::from_secs(3600));
-        let force_open = since >= Duration::from_millis(GATE_FORCE_MS);
-        let due = force || force_open || since >= Duration::from_millis(300);
+        // 结论只缓存 120ms（≈ 一个轮询周期）：每个 tick 都重探一次卡名行，
+        // 选卡界面一出现就能放行；战斗画面里每次探针只是一次 7ms 的抓图 + 纯像素统计。
+        // 旧的 300ms 缓存 + 「每 4 秒强制放行一次」的安全网已去掉：兜底闸门现在只认
+        // 「卡名行上数得到 3/4 张卡」，不需要靠强制放行兜任何东西。
+        let due = force || since >= Duration::from_millis(120);
         let open = if due {
-            // 先盖时间戳：offer_band_gate 内部靠它判断「距上次全量检测多久」，
-            // 不先写的话它会把每一轮都当成 overdue 直接放行。
             state.engine.lock().unwrap().last_detector_at = Some(now);
-            let open = force_open || fallback_gate(state, (ax, ay, s.game_width as i32, s.game_height as i32));
+            let open = fallback_gate(state, (ax, ay, s.game_width as i32, s.game_height as i32));
             state.engine.lock().unwrap().last_gate_open = open;
             open
         } else {
@@ -1412,38 +1587,24 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     let _ = state.engine.lock().unwrap().miss_count;
     if crops.is_empty() && !detector_ran && !gated_out {
         let mut fixed_centers = Vec::new();
-        // 闸门刚在卡名行里量到卡位（3 卡或 4 卡）→ 按量到的中心裁，一卡一块正好盖住卡名。
+        // 闸门刚在卡名行里量到卡位（3 卡或 4 卡）→ 直接从它留下的那条整行宽带里裁：
+        // 框宽按量到的卡名簇宽度收紧、纵向按标题行金色质心对齐，不再一卡抓一次屏。
         let rect = capture::game_client_rect().unwrap_or((ax, ay, s.game_width as i32, s.game_height as i32));
-        let measured = state
-            .engine
-            .lock()
-            .unwrap()
-            .fallback_cards
-            .clone()
-            .filter(|(r, cs)| *r == rect && (cs.len() == 3 || cs.len() == 4))
-            .map(|(_, cs)| cs);
-        if let Some(cs) = measured {
-            let k = rect.3 as f64 / 1080.0;
-            let (cw, ch, cy) = (((260.0 * k).round() as i32).max(40), ((47.0 * k).round() as i32).max(12), (433.0 * k).round() as i32);
-            for cx in &cs {
-                let x = rect.0 + cx - cw / 2;
-                match capture::capture_rect(x, rect.1 + cy, cw, ch) {
-                    Ok(img) => {
-                        crops.push(analyze(img));
-                        fixed_centers.push((x + cw / 2, rect.1 + cy + ch / 2));
-                    }
-                    Err(err) => {
-                        state.engine.lock().unwrap().status = format!("截图失败: {}", err);
-                        return None;
-                    }
-                }
+        let probe = {
+            let e = state.engine.lock().unwrap();
+            e.fallback_probe.as_ref().filter(|p| p.rect == rect).cloned()
+        };
+        if let Some(p) = probe {
+            for (img, ctr) in fallback_crops_from_probe(&p) {
+                crops.push(analyze(img));
+                fixed_centers.push(ctr);
             }
             if crops.len() == 4 {
                 log::info!("固定坐标兜底：卡名行里数到 4 张卡，按 4 卡布局裁剪（模型缺失时的 4 选 1）");
             }
-        } else {
-            let rects = s.augment_rects();
-            for r in &rects {
+        } else if custom {
+            // 用户手填的 3 个固定矩形（设置里指定的坐标）：唯一允许绕过卡名行闸门的路径。
+            for r in &s.augment_rects() {
                 match capture::capture_rect(ax + r.x, ay + r.y, r.width, r.height) {
                     Ok(img) => {
                         crops.push(analyze(img));
@@ -1461,6 +1622,11 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         // 和游戏里真实卡间距对不上（用户说的"间距变了"）。
         if fixed_centers.len() >= 2 {
             centers = Some(fixed_centers);
+        }
+        if crops.is_empty() {
+            // 兜底探针不在（几何对不上 / 探针过期）：整轮不做 OCR，也清掉过期探针。
+            // 不拿写死的 3 个矩形往任意画面上硬裁 —— 那正是战斗画面刷出「大心」「部」的来源。
+            state.engine.lock().unwrap().fallback_probe = None;
         }
     }
     // 检测器漏检兜底：刷新海克斯时的重抽动画常让 ONNX 只吐 0~2 个点。
@@ -1690,11 +1856,17 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         // 装备名表（海克斯大乱斗里有「装备三选一」，不能按符文推荐）
         let item_names = item_name_index(state, &cat);
         let mut item_like = 0usize;
-        for c in &crops {
-            let p = preprocess(&c.img, None);
-            match engine.recognize(&p) {
-                Ok(r) => {
-                    ocr_ms += r.elapsed_ms;
+        // 同一屏的 3~4 张卡尺寸一致（见 fallback_crops_from_probe / detect_crops）：
+        // 拼成一批一次推理。逐张跑时每张都要一次 session 往返 + 线程池同步，3 张 ≈ 44ms；
+        // 一批 ≈ 10ms。
+        let preps: Vec<_> = crops.iter().map(|c| preprocess(&c.img, None)).collect();
+        let t_ocr = Instant::now();
+        let batch = engine.recognize_batch(&preps);
+        let ocr_wall_ms = t_ocr.elapsed().as_secs_f64() * 1000.0;
+        match batch {
+            Ok(results) => {
+                ocr_ms += ocr_wall_ms;
+                for r in results {
                     let text = r.text.trim().to_string();
                     // 两路匹配取高分：CTC 目录打分直接用逐帧概率，不依赖逐字解码；
                     // 旧的字符串模糊匹配作兜底（别名表白名单等仍只有它有）。
@@ -1745,7 +1917,9 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
                         ctc_confidence_floor(via_ctc, ctc_margin),
                     ));
                 }
-                Err(err) => {
+            }
+            Err(err) => {
+                for _ in 0..crops.len() {
                     raws.push((format!("<OCR错误: {}>", err), 0.0));
                     obs.push(crate::stability::Observation::none());
                 }
@@ -3781,6 +3955,106 @@ mod tests {
         }
         let m = match_card_layout(&cl, 2560, 1440);
         assert_eq!(m.map(|(n, _)| n), Some(4), "{cl:?}");
+    }
+
+    /// 无检测器兜底：按 fallback_gate 的口径从真实夹具拼出探针（宽带 → 卡名簇 → 标题行质心），
+    /// 再从**同一张**宽带里裁 3/4 块卡名。验证：
+    ///  * 卡名簇的左右缘落在卡名文字上（y 轴宽度是文字宽度量级，不是整卡宽）；
+    ///  * 裁框宽度按簇宽收紧（[200, 400]），且同一屏同尺寸（批量 OCR 的前提）；
+    ///  * 裁框纵向把标题行放在正中（金色质心偏离中线 ≤ 4px）。
+    #[test]
+    fn fallback_probe_crops_tight_and_centered() {
+        for (file, n) in [
+            ("tests/fixtures/offer_strip_3cards_2560x200.png", 3usize),
+            ("tests/fixtures/offer_strip_4cards_hover_2560x200.png", 4usize),
+        ] {
+            let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+            let img = image::ImageReader::open(&p).expect("夹具应存在").decode().expect("解码失败").to_rgb8();
+            let raw = img.into_raw();
+            let (w, rh) = (2560i32, 1440i32);
+            let k = rh as f64 / 1080.0;
+            let fs = resolution_scale(rh);
+            let ch = ((47.0 * k).round() as i32).max(12);
+            let cy = (433.0 * k).round() as i32;
+            let pad = (8.0 * k).round() as i32;
+            let sy = (cy - pad).max(0);
+            let sh = (ch + pad * 2).min(rh - sy);
+            let (_, fh) = offer_crop_size(rh);
+            let extra_bot = (10.0 * fs).round() as i32;
+            // 夹具 = 客户区 y 540..740 的一条：真实宽带会从 sy-extra_top（512）起，
+            // 夹具里没有 540 以上的行，所以这里把宽带裁到夹具覆盖的范围（band_y=540）。
+            let band_y = 540i32;
+            let band_h = (sy + sh + extra_bot - band_y).min((rh - band_y).min(200)).max(fh);
+            let band = RgbImage {
+                width: w as u32,
+                height: band_h as u32,
+                data: raw[..band_h as usize * w as usize * 3].to_vec(),
+            };
+            // 与 fallback_gate 同一入口：喂宽带 + 标题条在宽带里的位置，量出卡位探针
+            let probe = probe_from_band(band, (0, 0, w, rh), band_y, sy - band_y, sh).expect("应量到卡位");
+            assert_eq!(probe.cards.len(), n, "{file}: {:?}", probe.cards);
+            for c in &probe.cards {
+                let wd = c.x1 - c.x0 + 1;
+                assert!(wd > 40 && wd < 240, "{file}: 卡名簇宽应在文字宽度量级（不是整卡宽）: {c:?}");
+            }
+            let crops = fallback_crops_from_probe(&probe);
+            assert_eq!(crops.len(), n, "{file}: 应裁出 {n} 块");
+            let fw = crops[0].0.width;
+            assert!(crops.iter().all(|(im, _)| im.width == fw && im.height as i32 == fh), "{file}: 同屏裁框应同尺寸");
+            assert!(fw as i32 <= (400.0 * fs).round() as i32 && fw as i32 >= (200.0 * fs).round() as i32, "{file}: fw={fw}");
+            for (i, (im, _)) in crops.iter().enumerate() {
+                // 金色文字行的纵向质心应贴近裁框中线
+                let c = title_row_center(im, &[(0, im.width as i32 - 1)]).expect("裁框里应有标题字");
+                assert!(
+                    (c - fh as f32 / 2.0).abs() <= 4.0,
+                    "{file} 第{i}块: 标题行质心 {c:.1} 应居中于 {}",
+                    fh as f32 / 2.0
+                );
+            }
+        }
+    }
+
+    /// 2026-12-25 实机（2560×1440，三选一：战争交响乐 / 利刃华尔兹 / 夺金）。
+    ///
+    /// 实机卡名是奶油白 `(240,230,210)`，旧金色判据（`r-b>=30`）刚好卡在门槛线上：
+    /// 两字短名「夺金」采样后只剩 200 个金像素 < 门槛 202，整簇被丢 → 闸门在卡名行里
+    /// 只数到 2 张卡 → 3/4 卡布局对不上 → 整轮拦下、OCR 不跑、浮层不出现
+    /// （用户反馈的现象：「一个海克斯没识别到就不显示了」）。
+    /// 放宽为 is_title_gold 后必须能量到 3 张卡，并且第 3 张（两字短名）裁框盖住文字。
+    #[test]
+    fn real_strip_with_two_char_name_matches_layout() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/offer_strip_3cards_duojin_2560x200.png");
+        let img = image::ImageReader::open(&p).expect("夹具应存在").decode().expect("解码失败").to_rgb8();
+        let (w, h) = img.dimensions();
+        assert_eq!((w, h), (2560, 200));
+        let raw = img.into_raw();
+        let (rw, rh) = (2560i32, 1440i32);
+        let fs = resolution_scale(rh);
+        let sy = (433.0 * rh as f64 / 1080.0).round() as i32 - (8.0 * rh as f64 / 1080.0).round() as i32; // 566
+        let sh = (((47.0 * rh as f64 / 1080.0).round() as i32).max(12) + 2 * (8.0 * rh as f64 / 1080.0).round() as i32).min(rh - sy);
+        let (_, fh) = offer_crop_size(rh);
+        let extra_bot = (10.0 * fs).round() as i32;
+        // 夹具 = 客户区 y 540..740 的一条，宽带按 fallback_gate 的算法裁到夹具覆盖范围内
+        let band_y = 540i32;
+        let band_h = (sy + sh + extra_bot - band_y).min(200).max(fh);
+        let band = RgbImage { width: w, height: band_h as u32, data: raw[..band_h as usize * w as usize * 3].to_vec() };
+        let probe = probe_from_band(band, (0, 0, rw, rh), band_y, sy - band_y, sh).expect("应量到 3 张卡位");
+        assert_eq!(probe.cards.len(), 3, "{:?}", probe.cards);
+        // 第 3 张是两字短名「夺金」：簇左右缘应在 1745..1793，中心对得上布局 1771
+        let c3 = probe.cards[2];
+        assert!(c3.x0 > 1700 && c3.x1 < 1850, "第 3 张簇应落在「夺金」上: {c3:?}");
+        assert!((c3.cx - 1771).abs() <= 6, "第 3 张卡中心应对上布局 1771: {c3:?}");
+        let crops = fallback_crops_from_probe(&probe);
+        assert_eq!(crops.len(), 3);
+        for (i, (im, _)) in crops.iter().enumerate() {
+            let c = title_row_center(im, &[(0, im.width as i32 - 1)]).expect("裁框里应有标题字");
+            assert!((c - fh as f32 / 2.0).abs() <= 4.0, "第{i}块: 标题行质心 {c:.1} 应居中于 {}", fh as f32 / 2.0);
+        }
+        // 第 3 块裁框横向必须完整盖住「夺金」两字（簇 1745..1793）
+        let (im3, ctr3) = &crops[2];
+        let x_right = ctr3.0 + im3.width as i32 / 2;
+        assert!(ctr3.0 - im3.width as i32 / 2 <= 1745 && x_right >= 1793, "第 3 块裁框应盖住「夺金」: ctr={} fw={}", ctr3.0, im3.width);
     }
 
     #[test]

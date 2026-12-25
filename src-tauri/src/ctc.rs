@@ -72,37 +72,43 @@ impl CatalogEncoder {
             let (Some(c0), None) = (chars.next(), chars.next()) else { continue };
             char_index.entry(c0).or_insert(i + 1); // 类别 0 是 blank，字典第 i 行是类别 i+1
         }
-        let mut entries: Vec<Entry> = Vec::new();
+        // 第一步：保留标点的文本作主文本（见 ctc_texts）。同文本只留第一条（重名的后者跳过）。
+        let mut plans: Vec<(usize, String, String)> = Vec::new(); // (augment_index, 归一化名, 主文本)
         for (i, a) in catalog.augments.iter().enumerate() {
-            let norm = crate::catalog::normalize(&a.name);
-            if norm.is_empty() {
+            let texts = ctc_texts(&a.name, &char_index);
+            let Some(primary) = texts.first() else { continue };
+            if plans.iter().any(|p| &p.2 == primary) {
                 continue;
             }
-            let mut codes = Vec::with_capacity(norm.chars().count());
-            let mut ok = true;
-            for ch in norm.chars() {
-                match char_index.get(&ch) {
-                    Some(&c) => codes.push(c as u32),
-                    None => {
-                        ok = false;
-                        break;
-                    }
-                }
-            }
-            if !ok || codes.is_empty() {
+            plans.push((i, crate::catalog::normalize(&a.name), primary.clone()));
+        }
+        // 第二步：去标点的别名（如「升级耀光」）。只有该文本没被任何条目的主文本占用才加：
+        // 这样「罪恶快感」仍归 1322 那条（它的主文本就是无叹号的），不会被 3004 的别名抢走。
+        let mut extras: Vec<(usize, String, String)> = Vec::new();
+        for (i, a) in catalog.augments.iter().enumerate() {
+            if !plans.iter().any(|p| p.0 == i) {
                 continue;
             }
-            // 同名不同条目（「罪恶快感」与「罪恶快感！」归一化后相同）只保留第一条
-            if entries.iter().any(|e| e.name.as_str() == norm) {
+            let texts = ctc_texts(&a.name, &char_index);
+            if texts.len() < 2 {
                 continue;
             }
+            let alias = texts[1].clone();
+            if plans.iter().any(|p| p.2 == alias) || extras.iter().any(|p| p.2 == alias) {
+                continue;
+            }
+            extras.push((i, crate::catalog::normalize(&a.name), alias));
+        }
+        let mut entries = Vec::with_capacity(plans.len() + extras.len());
+        for (i, name, text) in plans.into_iter().chain(extras) {
+            let codes: Vec<u32> = text.chars().map(|c| char_index[&c] as u32).collect();
             let mut ext = Vec::with_capacity(codes.len() * 2 + 1);
             ext.push(BLANK);
             for &c in &codes {
                 ext.push(c);
                 ext.push(BLANK);
             }
-            entries.push(Entry { augment_index: i, name: norm, ext, official_only: a.official_only });
+            entries.push(Entry { augment_index: i, name, ext, official_only: catalog.augments[i].official_only });
         }
         Self { entries }
     }
@@ -116,26 +122,23 @@ impl CatalogEncoder {
         if t_len == 0 || classes == 0 || self.entries.is_empty() {
             return None;
         }
-        let mut best: Option<(usize, f32)> = None; // (entry idx, ll)
-        let mut second_ll = f32::NEG_INFINITY;
-        for (ei, e) in self.entries.iter().enumerate() {
-            let ll = ctc_ll(logp, t_len, classes, &e.ext);
-            match best {
-                None => best = Some((ei, ll)),
-                Some((_, b)) => {
-                    if ll > b {
-                        second_ll = second_ll.max(b);
-                        best = Some((ei, ll));
-                    } else if ll > second_ll {
-                        second_ll = ll;
-                    }
-                }
-            }
-        }
-        let (bi, bl) = best?;
+        let lls: Vec<f32> = self.entries.iter().map(|e| ctc_ll(logp, t_len, classes, &e.ext)).collect();
+        let (bi, &bl) = lls
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))?;
         if bl < min_ll {
             return None;
         }
+        // 第二名只算「别的符文」：同一个 augment 的别名条目（带/不带标点）本来就是同一张卡，
+        // 不能拿来压 margin —— 否则「升级：耀光」会在大半帧里被自己的去标点别名拉成低分。
+        let best_aug = self.entries[bi].augment_index;
+        let second_ll = lls
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| self.entries[*i].augment_index != best_aug)
+            .map(|(_, &v)| v)
+            .fold(f32::NEG_INFINITY, f32::max);
         let margin = bl - second_ll.max(bl - 20.0);
         Some(CtcMatch {
             augment_index: self.entries[bi].augment_index,
@@ -145,6 +148,27 @@ impl CatalogEncoder {
             score: score_from(margin),
         })
     }
+}
+
+/// 一个目录名字在 CTC 索引里可用的文本候选：
+/// 第一个是「只去空白、保留字典认识的标点」的名字（如「罪恶快感！」「升级：耀光」），
+/// 第二个（若有）是 `catalog::normalize` 去掉全部非字母数字的版本（如「罪恶快感」「升级耀光」）。
+///
+/// 为什么不再统一用 normalize：目录里同时有「罪恶快感」(id 1322) 和「罪恶快感！」(id 3004)，
+/// 归一化后一模一样，旧逻辑按归一化名去重只留第一条 —— 纯「罪恶快感」帧被答成 3004
+/// （推荐数据挂错条目），两张同屏时还因 index 相同被 dedupe_frame 丢掉一槽（整轮只能 2/3）。
+fn ctc_texts(name: &str, char_index: &std::collections::HashMap<char, usize>) -> Vec<String> {
+    let encodable = |t: &str| !t.is_empty() && t.chars().all(|c| char_index.contains_key(&c));
+    let mut out: Vec<String> = Vec::new();
+    let kept: String = name.chars().filter(|c| !c.is_whitespace()).collect();
+    if encodable(&kept) {
+        out.push(kept);
+    }
+    let plain = crate::catalog::normalize(name);
+    if !out.first().map(|p| *p == plain).unwrap_or(false) && encodable(&plain) {
+        out.push(plain);
+    }
+    out
 }
 
 /// 标准 CTC 前向算法（log 域），返回该候选的 log 似然。
@@ -210,6 +234,10 @@ mod tests {
 
     /// 构造一帧「逐字清晰」的 log 概率矩阵：每两步读一个字，中间是 blank
     fn clear_frame(text: &str, classes: usize) -> Vec<f32> {
+        clear_frame_with(&keys(), text, classes)
+    }
+
+    fn clear_frame_with(keys: &[String], text: &str, classes: usize) -> Vec<f32> {
         let mut rows = Vec::new();
         let mut push = |c: Option<usize>| {
             let mut row = vec![-20.0f32; classes];
@@ -218,12 +246,42 @@ mod tests {
         };
         push(None);
         for ch in text.chars() {
-            let idx = keys().iter().position(|k| k.as_str() == ch.to_string()).unwrap() + 1;
+            let idx = keys.iter().position(|k| k.as_str() == ch.to_string()).unwrap() + 1;
             push(Some(idx));
             push(Some(idx));
             push(None);
         }
         rows
+    }
+
+    /// 「罪恶快感！」与「罪恶快感」归一化后同名（目录里两条真实条目 id 3004 / 1322）。
+    /// 旧逻辑按归一化名去重只留第一条：纯「罪恶快感」帧会被答成 3004，两张同屏时
+    /// 又因 index 相同在 dedupe_frame 里丢一槽。现在保留标点作主文本，两者各归各的；
+    /// 去标点的别名只在没被别的条目主文本占用时才加，且同一条目的别名不压 margin。
+    #[test]
+    fn punctuation_names_are_distinguished() {
+        let ks: Vec<String> = ["罪", "恶", "快", "感", "！", "升", "级", "：", "耀", "光", "循", "环"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let classes = ks.len() + 1;
+        let cat = cat_with(&["罪恶快感", "罪恶快感！", "升级：耀光", "循环往复"]);
+
+        let enc = CatalogEncoder::build(&ks, &cat);
+        let m = enc.score(&clear_frame_with(&ks, "罪恶快感！", classes), classes, -20.0).expect("带叹号帧应命中");
+        assert_eq!(cat.augments[m.augment_index].name, "罪恶快感！");
+        let m2 = enc.score(&clear_frame_with(&ks, "罪恶快感", classes), classes, -20.0).expect("不带叹号帧应命中");
+        assert_eq!(cat.augments[m2.augment_index].name, "罪恶快感");
+
+        // 同一条目（升级：耀光）的别名（升级耀光）不应把 margin 压下去
+        let m3 = enc.score(&clear_frame_with(&ks, "升级耀光", classes), classes, -20.0).expect("无冒号帧由别名兜住");
+        assert_eq!(cat.augments[m3.augment_index].name, "升级：耀光");
+        assert!(m3.margin > 15.0, "别名不应压 margin，实际 {}", m3.margin);
+
+        // 带标点的帧也走主文本（不怕被别名抢走）
+        let m4 = enc.score(&clear_frame_with(&ks, "升级：耀光", classes), classes, -20.0).expect("带冒号帧应命中");
+        assert_eq!(cat.augments[m4.augment_index].name, "升级：耀光");
+        assert!(m4.margin > 15.0, "margin 应拉满，实际 {}", m4.margin);
     }
 
     #[test]
