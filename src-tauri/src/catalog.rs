@@ -476,6 +476,21 @@ impl Catalog {
         Some((names, best))
     }
 
+    /// 最佳成品出装路线（按出场率 pr 最高；同率再比胜率）：五件套里出场最多的一条
+    pub fn best_order_by_pick(&self, hero: u64) -> Option<(Vec<String>, ItemOrder)> {
+        let ci = self.items.get(&hero)?;
+        let mut list: Vec<ItemOrder> = ci.orders.iter().filter(|o| o.games >= 50).cloned().collect();
+        list.sort_by(|a, b| {
+            b.pr
+                .partial_cmp(&a.pr)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.wr.partial_cmp(&a.wr).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        let best = list.into_iter().next()?;
+        let names = best.items.iter().map(|id| self.item_name(*id)).collect();
+        Some((names, best))
+    }
+
     /// 全部成品组合（ResG 第5件「装备组合」），带装备中文名，按选用率降序
     pub fn combos(&self, hero: u64) -> Vec<(Vec<String>, ItemOrder)> {
         let Some(ci) = self.items.get(&hero) else {

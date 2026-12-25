@@ -187,6 +187,17 @@ pub fn run() -> Result<()> {
             pipeline::create_overlay(app.handle())?;
             pipeline::prewarm_overlay(app.handle());
             pipeline::create_gear(app.handle())?;
+            // 出装窗左右方向键切换（胜率最高 / 出场率最高）：40ms 轮询 GetAsyncKeyState，
+            // 只读不抢键，不影响游戏里方向键原本的用途。
+            {
+                let h = app.handle().clone();
+                let _ = std::thread::Builder::new()
+                    .name("gear-keys".into())
+                    .spawn(move || loop {
+                        std::thread::sleep(std::time::Duration::from_millis(40));
+                        pipeline::poll_gear_keys(&h);
+                    });
+            }
             picker::create_picker(app.handle())?;
 
             // ---- 系统托盘：点窗口 X 只是收进托盘，真正退出走托盘右键「退出」----

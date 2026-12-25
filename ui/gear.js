@@ -3,6 +3,7 @@
   const nameEl = document.getElementById('gName');
   const wrEl = document.getElementById('gWr');
   const wr2El = document.getElementById('gWr2');
+  const modeEl = document.getElementById('gMode');
   const dlEl = document.getElementById('gDl');
   const metaEl = document.getElementById('gMeta');
   const itsEl = document.getElementById('its');
@@ -47,15 +48,18 @@
     return g + ' 局';
   }
 
-  // 只显示胜率最高的一套五件套（ResG「第5件」那张表），装备用 Data Dragon 图标
+  // 五件套两套口径：胜率最高(wr_order) / 出场率最高(pr_order)，左右方向键切换（Rust 轮询后下发 mode）
   function render(d) {
     if (!d || !d.hero) return;
-    const o = (d.orders && d.orders[0]) || d.order;
+    const wantMode = d.mode === 1 ? 1 : 0;
+    const mode = wantMode === 1 && d.pr_order ? 1 : 0;
+    const o = mode === 1 ? d.pr_order : (d.wr_order || d.pr_order);
     const hw = d.hero.wr;
-    const sig = String(d.hero.id) + '#' + (o ? o.wr.toFixed(4) + o.games : 'none') + '#' + (d.patch || '');
+    const sig = String(d.hero.id) + '#' + mode + '#' + (o ? o.wr.toFixed(4) + '/' + (o.pr != null ? o.pr.toFixed(4) : '') + '/' + o.games : 'none') + '#' + (d.patch || '');
     if (sig === lastSig) return;
     lastSig = sig;
 
+    if (modeEl) modeEl.textContent = (mode === 1 ? '出场率最高' : '胜率最高') + ' ←→切换';
     nameEl.textContent = d.hero.name || '未识别';
     wrEl.textContent = hw != null ? `全网 ${pct1(hw)}` + (d.hero.tier ? ` · ${d.hero.tier}` : '') : '';
 

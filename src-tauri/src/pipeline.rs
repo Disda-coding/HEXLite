@@ -82,6 +82,10 @@ pub struct Engine {
     /// 否则识别循环每次定位都会触发一次前端重排（zoom + 重新量高），形成抖动。
     pub gear_scale: f64,
     pub gear_sig: Option<u64>,
+    /// 出装窗路线口径：0 = 胜率最高（默认），1 = 出场率最高；左右方向键切换
+    pub gear_mode: u8,
+    pub gear_key_left_down: bool,
+    pub gear_key_right_down: bool,
     pub last_gear_sync: Option<Instant>,
     /// 多帧置信度累计 + 目录确认门槛（对标 HexBox 边车协议）
     pub tracker: crate::stability::Tracker,
@@ -197,6 +201,9 @@ impl Default for Engine {
             gear_h_css: GEAR_H_CSS,
             gear_scale: 0.0,
             gear_sig: None,
+            gear_mode: 0,
+            gear_key_left_down: false,
+            gear_key_right_down: false,
             last_gear_sync: None,
             tracker: crate::stability::Tracker::new(),
             last_conf: vec![0.0; 4],
@@ -447,9 +454,10 @@ fn push_gear(app: &tauri::AppHandle, hero: u64) -> bool {
             hex = cached.into_iter().take(6).map(|s| (cat.item_name(s.id), s)).collect();
         }
     }
-    let order = cat.best_order(hero);
-    // 只留胜率最高的一套：面板要小，别挡视野
-    let orders = cat.top_orders(hero, 1);
+    // 两套口径各留一条五件套：胜率最高 / 出场率最高（左右方向键切换，面板仍只占一行图标）
+    let wr_order = cat.best_order(hero);
+    let pr_order = cat.best_order_by_pick(hero);
+    let mode = state.engine.lock().unwrap().gear_mode;
     let (cname, cwr, ctier) = cat
         .champ_by_id
         .get(&hero)
@@ -468,12 +476,11 @@ fn push_gear(app: &tauri::AppHandle, hero: u64) -> bool {
         feed(s.id as u64);
         feed((s.wr * 10000.0).round() as u64);
     }
-    if let Some((_, o)) = &order {
-        feed((o.wr * 10000.0).round() as u64);
-    }
-    for (_, o) in &orders {
+    feed(mode as u64);
+    for (_, o) in wr_order.iter().chain(pr_order.iter()) {
         feed(o.games);
         feed((o.wr * 10000.0).round() as u64);
+        feed((o.pr * 10000.0).round() as u64);
     }
     {
         let mut e = state.engine.lock().unwrap();
@@ -497,11 +504,72 @@ fn push_gear(app: &tauri::AppHandle, hero: u64) -> bool {
         "patch": cat.meta.patch,
         "resg": resg.iter().map(item).collect::<Vec<_>>(),
         "hex": hex.iter().take(5).map(item).collect::<Vec<_>>(),
-        "order": order.map(route),
-        "orders": orders.into_iter().map(route).collect::<Vec<_>>(),
+        "mode": mode,
+        "wr_order": wr_order.map(route),
+        "pr_order": pr_order.map(route),
     });
     let _ = app.emit_to("gear", "gear-update", payload);
     true
+}
+
+#[cfg(windows)]
+fn async_key_down(vk: i32) -> bool {
+    #[link(name = "user32")]
+    extern "system" {
+        fn GetAsyncKeyState(vk: i32) -> i16;
+    }
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
+#[cfg(not(windows))]
+fn async_key_down(_vk: i32) -> bool {
+    false
+}
+
+const VK_LEFT: i32 = 0x25;
+const VK_RIGHT: i32 = 0x27;
+
+/// 出装窗可见时轮询左右方向键（`GetAsyncKeyState` 只读，不抢游戏的按键）：
+/// 左 = 胜率最高，右 = 出场率最高，按下沿切换并重推当前英雄出装。
+/// 由独立 40ms 轮询线程调用（见 lib.rs），不受识别节流影响。
+pub fn poll_gear_keys(app: &tauri::AppHandle) {
+    let state = app.state::<Shared>();
+    let gear_on = state.engine.lock().unwrap().gear_geom.is_some();
+    if !gear_on {
+        let mut e = state.engine.lock().unwrap();
+        e.gear_key_left_down = false;
+        e.gear_key_right_down = false;
+        return;
+    }
+    let left = async_key_down(VK_LEFT);
+    let right = async_key_down(VK_RIGHT);
+    let switched: Option<u8> = {
+        let mut e = state.engine.lock().unwrap();
+        let l_edge = left && !e.gear_key_left_down;
+        let r_edge = right && !e.gear_key_right_down;
+        e.gear_key_left_down = left;
+        e.gear_key_right_down = right;
+        if l_edge && e.gear_mode != 0 {
+            e.gear_mode = 0;
+            Some(0)
+        } else if r_edge && e.gear_mode != 1 {
+            e.gear_mode = 1;
+            Some(1)
+        } else {
+            None
+        }
+    };
+    if let Some(m) = switched {
+        let s = state.settings.lock().unwrap().clone();
+        let hero = {
+            let e = state.engine.lock().unwrap();
+            resolve_hero(&s, &e)
+        };
+        log::info!("出装窗切换：{}", if m == 0 { "胜率最高" } else { "出场率最高" });
+        if let Some(h) = hero {
+            push_gear(app, h);
+        }
+    }
 }
 
 /// 每 500ms：真的在对局里知道英雄就把出装推到右上角，否则收起（桌面上绝不显示）
