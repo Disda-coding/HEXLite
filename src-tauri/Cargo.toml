@@ -6,7 +6,10 @@ description = "海克斯大乱斗强化符文推荐助手（屏幕识别 + 数�
 
 [lib]
 name = "hexlite_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+# 只面向 Windows 桌面：exe 直接静态链接 rlib 即可。
+# 不再生成 staticlib / cdylib —— 那两种产物是 tauri 移动端模板才要的，
+# 会让同一份 lib 源码多编两遍（每次改代码多花约 1 分钟）。
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
