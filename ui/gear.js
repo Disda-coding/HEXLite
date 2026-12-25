@@ -48,18 +48,28 @@
     return g + ' 局';
   }
 
-  // 五件套两套口径：胜率最高(wr_order) / 出场率最高(pr_order)，左右方向键切换（Rust 轮询后下发 mode）
+  // 数据里有的全部五件套路线（routes，按胜率降序）：
+  // ←/→ 在全部路线间循环，↑ 回胜率最高（wr_idx = 0），↓ 回出场率最高（pr_idx）；Rust 轮询后下发 sel。
   function render(d) {
     if (!d || !d.hero) return;
-    const wantMode = d.mode === 1 ? 1 : 0;
-    const mode = wantMode === 1 && d.pr_order ? 1 : 0;
-    const o = mode === 1 ? d.pr_order : (d.wr_order || d.pr_order);
+    const routes = Array.isArray(d.routes) && d.routes.length
+      ? d.routes
+      : [d.wr_order, d.pr_order].filter(Boolean);
+    const len = routes.length;
+    let sel = Number(d.sel);
+    if (!Number.isFinite(sel) || sel < 0 || sel >= len) sel = 0;
+    const wrIdx = Number.isFinite(Number(d.wr_idx)) ? Math.max(0, Math.min(len - 1, Number(d.wr_idx))) : 0;
+    const prIdx = Number.isFinite(Number(d.pr_idx)) && len ? Math.max(0, Math.min(len - 1, Number(d.pr_idx))) : -1;
+    const o = len ? routes[sel] : null;
     const hw = d.hero.wr;
-    const sig = String(d.hero.id) + '#' + mode + '#' + (o ? o.wr.toFixed(4) + '/' + (o.pr != null ? o.pr.toFixed(4) : '') + '/' + o.games : 'none') + '#' + (d.patch || '');
+    const sig = String(d.hero.id) + '#' + sel + '/' + len + '#' + (o ? o.wr.toFixed(4) + '/' + (o.pr != null ? o.pr.toFixed(4) : '') + '/' + o.games : 'none') + '#' + (d.patch || '');
     if (sig === lastSig) return;
     lastSig = sig;
 
-    if (modeEl) modeEl.textContent = (mode === 1 ? '出场率最高' : '胜率最高') + ' ←→切换';
+    if (modeEl) {
+      const tag = sel === wrIdx ? '胜率最高' : (sel === prIdx ? '出场率最高' : '出装');
+      modeEl.textContent = len > 1 ? `${tag} ${sel + 1}/${len} ↑↓←→` : tag;
+    }
     nameEl.textContent = d.hero.name || '未识别';
     wrEl.textContent = hw != null ? `全网 ${pct1(hw)}` + (d.hero.tier ? ` · ${d.hero.tier}` : '') : '';
 

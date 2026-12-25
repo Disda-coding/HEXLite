@@ -491,6 +491,58 @@ impl Catalog {
         Some((names, best))
     }
 
+    /// 出装窗可选路线：数据里全部成品五件套（样本 ≥50），按胜率降序、同一套装备去重。
+    /// 返回 `(routes, wr_idx, pr_idx)`：`wr_idx` 恒为 0（胜率最高），`pr_idx` 为出场率最高那条。
+    /// 最多保留 `max` 条；若出场率最高那条排在 max 之外则补进列表末尾，保证 ↓ 能跳到。
+    pub fn gear_routes(&self, hero: u64, max: usize) -> (Vec<(Vec<String>, ItemOrder)>, usize, usize) {
+        let Some(ci) = self.items.get(&hero) else {
+            return (vec![], 0, 0);
+        };
+        let mut list: Vec<ItemOrder> = ci.orders.iter().filter(|o| o.games >= 50).cloned().collect();
+        list.sort_by(|a, b| {
+            b.wr.partial_cmp(&a.wr)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then(b.pr.partial_cmp(&a.pr).unwrap_or(std::cmp::Ordering::Equal))
+        });
+        // 同一套装备（与购买顺序无关）只留胜率最高的一条
+        let mut seen = std::collections::HashSet::new();
+        list.retain(|o| {
+            let mut key = o.items.clone();
+            key.sort_unstable();
+            seen.insert(key)
+        });
+        if list.is_empty() {
+            return (vec![], 0, 0);
+        }
+        let max = max.max(1);
+        let pr_full = list
+            .iter()
+            .enumerate()
+            .max_by(|a, b| {
+                a.1.pr
+                    .partial_cmp(&b.1.pr)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then(a.1.wr.partial_cmp(&b.1.wr).unwrap_or(std::cmp::Ordering::Equal))
+            })
+            .map(|(i, _)| i)
+            .unwrap_or(0);
+        let pr_best = list[pr_full].clone();
+        list.truncate(max);
+        let mut pr_idx = pr_full;
+        if pr_idx >= list.len() {
+            list.push(pr_best);
+            pr_idx = list.len() - 1;
+        }
+        let routes = list
+            .into_iter()
+            .map(|o| {
+                let names = o.items.iter().map(|id| self.item_name(*id)).collect();
+                (names, o)
+            })
+            .collect();
+        (routes, 0, pr_idx)
+    }
+
     /// 全部成品组合（ResG 第5件「装备组合」），带装备中文名，按选用率降序
     pub fn combos(&self, hero: u64) -> Vec<(Vec<String>, ItemOrder)> {
         let Some(ci) = self.items.get(&hero) else {
@@ -548,5 +600,64 @@ impl Catalog {
             }
         }
         best.filter(|b| b.0 >= 70.0).map(|b| b.1)
+    }
+}
+
+#[cfg(test)]
+mod gear_route_tests {
+    use super::*;
+
+    fn mk_route(id: u64, games: u64, wr: f64, pr: f64) -> ItemOrder {
+        ItemOrder { items: vec![id as u32, id as u32 + 1, id as u32 + 2, id as u32 + 3, id as u32 + 4], games, wr, pr }
+    }
+
+    fn cat_with(orders: Vec<ItemOrder>) -> Catalog {
+        let mut c = Catalog::default();
+        for id in 1..=200u32 {
+            c.item_names.insert(id, format!("装备{}", id));
+        }
+        let mut ci = ChampionItems::default();
+        ci.orders = orders;
+        c.items.insert(7, ci);
+        c
+    }
+
+    #[test]
+    fn gear_routes_sorted_by_wr_and_locate_pr_best() {
+        // 数据顺序打乱：胜率最高 A、出场率最高 B
+        let c = cat_with(vec![
+            mk_route(20, 800, 0.50, 0.05),
+            mk_route(10, 900, 0.56, 0.12),
+            mk_route(30, 700, 0.53, 0.42),
+            mk_route(40, 20, 0.70, 0.90), // 样本不足 50，跳过
+        ]);
+        let (routes, wr_idx, pr_idx) = c.gear_routes(7, 8);
+        assert_eq!(routes.len(), 3);
+        assert_eq!(wr_idx, 0);
+        assert!((routes[wr_idx].1.wr - 0.56).abs() < 1e-9);
+        assert_eq!(pr_idx, 1);
+        assert!((routes[pr_idx].1.pr - 0.42).abs() < 1e-9);
+        // 同一套装备换了购买顺序只留一条
+        let c2 = cat_with(vec![
+            ItemOrder { items: vec![1, 2, 3, 4, 5], games: 500, wr: 0.55, pr: 0.2 },
+            ItemOrder { items: vec![1, 3, 2, 5, 4], games: 500, wr: 0.52, pr: 0.3 },
+        ]);
+        let (routes2, _, _) = c2.gear_routes(7, 8);
+        assert_eq!(routes2.len(), 1);
+        assert!((routes2[0].1.wr - 0.55).abs() < 1e-9);
+        // 出场率最高排在 max 之外时补进列表，↓ 跳得到
+        let c3 = cat_with(vec![
+            mk_route(10, 900, 0.56, 0.10),
+            mk_route(20, 800, 0.55, 0.12),
+            mk_route(30, 700, 0.54, 0.13),
+            mk_route(40, 600, 0.50, 0.45),
+        ]);
+        let (routes3, _, pr_idx3) = c3.gear_routes(7, 2);
+        assert_eq!(routes3.len(), 3);
+        assert_eq!(pr_idx3, 2);
+        assert!((routes3[pr_idx3].1.pr - 0.45).abs() < 1e-9);
+        // 没有数据：空列表不 panic
+        let (empty, w, p) = Catalog::default().gear_routes(999, 8);
+        assert!(empty.is_empty() && w == 0 && p == 0);
     }
 }

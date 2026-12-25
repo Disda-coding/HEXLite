@@ -82,10 +82,18 @@ pub struct Engine {
     /// 否则识别循环每次定位都会触发一次前端重排（zoom + 重新量高），形成抖动。
     pub gear_scale: f64,
     pub gear_sig: Option<u64>,
-    /// 出装窗路线口径：0 = 胜率最高（默认），1 = 出场率最高；左右方向键切换
-    pub gear_mode: u8,
+    /// 出装窗当前选中的路线下标（`catalog::gear_routes` 顺序：0 = 胜率最高）。
+    /// ←/→ 在数据里有的全部路线间循环，↑ 跳回胜率最高，↓ 跳回出场率最高。
+    pub gear_sel: usize,
+    /// 上一次构建路线列表对应的英雄：换英雄时选中回到 0（胜率最高）
+    pub gear_route_hero: Option<u64>,
+    /// 最近一次路线列表长度 / 出场率最高那条的下标（按键取模、↓ 跳转用）
+    pub gear_route_len: usize,
+    pub gear_pr_idx: usize,
     pub gear_key_left_down: bool,
     pub gear_key_right_down: bool,
+    pub gear_key_up_down: bool,
+    pub gear_key_down_down: bool,
     pub last_gear_sync: Option<Instant>,
     /// 多帧置信度累计 + 目录确认门槛（对标 HexBox 边车协议）
     pub tracker: crate::stability::Tracker,
@@ -201,9 +209,14 @@ impl Default for Engine {
             gear_h_css: GEAR_H_CSS,
             gear_scale: 0.0,
             gear_sig: None,
-            gear_mode: 0,
+            gear_sel: 0,
+            gear_route_hero: None,
+            gear_route_len: 0,
+            gear_pr_idx: 0,
             gear_key_left_down: false,
             gear_key_right_down: false,
+            gear_key_up_down: false,
+            gear_key_down_down: false,
             last_gear_sync: None,
             tracker: crate::stability::Tracker::new(),
             last_conf: vec![0.0; 4],
@@ -454,10 +467,20 @@ fn push_gear(app: &tauri::AppHandle, hero: u64) -> bool {
             hex = cached.into_iter().take(6).map(|s| (cat.item_name(s.id), s)).collect();
         }
     }
-    // 两套口径各留一条五件套：胜率最高 / 出场率最高（左右方向键切换，面板仍只占一行图标）
-    let wr_order = cat.best_order(hero);
-    let pr_order = cat.best_order_by_pick(hero);
-    let mode = state.engine.lock().unwrap().gear_mode;
+    // 数据里有的成品路线（按胜率降序）：←/→ 在全部路线间循环，↑ 回到胜率最高（下标 0），
+    // ↓ 回到出场率最高（pr_idx）。面板仍只占一行图标。
+    let (routes, wr_idx, pr_idx) = cat.gear_routes(hero, GEAR_ROUTE_MAX);
+    let sel = {
+        let mut e = state.engine.lock().unwrap();
+        let changed = e.gear_route_hero != Some(hero);
+        e.gear_route_hero = Some(hero);
+        e.gear_route_len = routes.len();
+        e.gear_pr_idx = pr_idx;
+        if changed || routes.is_empty() || e.gear_sel >= routes.len() {
+            e.gear_sel = 0;
+        }
+        e.gear_sel
+    };
     let (cname, cwr, ctier) = cat
         .champ_by_id
         .get(&hero)
@@ -476,11 +499,14 @@ fn push_gear(app: &tauri::AppHandle, hero: u64) -> bool {
         feed(s.id as u64);
         feed((s.wr * 10000.0).round() as u64);
     }
-    feed(mode as u64);
-    for (_, o) in wr_order.iter().chain(pr_order.iter()) {
+    feed(sel as u64);
+    for (_, o) in routes.iter() {
         feed(o.games);
         feed((o.wr * 10000.0).round() as u64);
         feed((o.pr * 10000.0).round() as u64);
+        for id in &o.items {
+            feed(*id as u64);
+        }
     }
     {
         let mut e = state.engine.lock().unwrap();
@@ -504,9 +530,14 @@ fn push_gear(app: &tauri::AppHandle, hero: u64) -> bool {
         "patch": cat.meta.patch,
         "resg": resg.iter().map(item).collect::<Vec<_>>(),
         "hex": hex.iter().take(5).map(item).collect::<Vec<_>>(),
-        "mode": mode,
-        "wr_order": wr_order.map(route),
-        "pr_order": pr_order.map(route),
+        "sel": sel,
+        "wr_idx": wr_idx,
+        "pr_idx": pr_idx,
+        "routes": routes.iter().cloned().map(route).collect::<Vec<_>>(),
+        // 兼容旧前端字段：未更新前端时仍能按 mode 切两套口径
+        "mode": if sel == pr_idx && pr_idx != wr_idx { 1 } else { 0 },
+        "wr_order": routes.get(wr_idx).cloned().map(route),
+        "pr_order": routes.get(pr_idx).cloned().map(route),
     });
     let _ = app.emit_to("gear", "gear-update", payload);
     true
@@ -526,12 +557,54 @@ fn async_key_down(_vk: i32) -> bool {
     false
 }
 
-const VK_LEFT: i32 = 0x25;
-const VK_RIGHT: i32 = 0x27;
+/// 出装窗最多保留几套路线（ResG 组合表最多 10 条，留一点余量）
+const GEAR_ROUTE_MAX: usize = 16;
 
-/// 出装窗可见时轮询左右方向键（`GetAsyncKeyState` 只读，不抢游戏的按键）：
-/// 左 = 胜率最高，右 = 出场率最高，按下沿切换并重推当前英雄出装。
-/// 由独立 40ms 轮询线程调用（见 lib.rs），不受识别节流影响。
+const VK_LEFT: i32 = 0x25;
+const VK_UP: i32 = 0x26;
+const VK_RIGHT: i32 = 0x27;
+const VK_DOWN: i32 = 0x28;
+
+/// 键盘方向键 → 出装窗选择变更（纯函数，便于单测）：
+/// ←/→ 在 len 条路线里循环，↑ 回胜率最高（0），↓ 回出场率最高（pr_idx）。
+/// 返回 `Some((新下标, 动作描述))`；没变化（或只有 1 套）返回 None。
+fn apply_gear_key(
+    sel: usize,
+    len: usize,
+    pr_idx: usize,
+    key: Option<GearKey>,
+) -> Option<(usize, &'static str)> {
+    if len == 0 {
+        return None;
+    }
+    let cur = sel.min(len - 1);
+    match key? {
+        GearKey::Left if len > 1 => Some(((cur + len - 1) % len, "← 上一套")),
+        GearKey::Right if len > 1 => Some(((cur + 1) % len, "→ 下一套")),
+        GearKey::Up if cur != 0 => Some((0, "↑ 胜率最高")),
+        GearKey::Down => {
+            let target = pr_idx.min(len - 1);
+            if cur != target {
+                Some((target, "↓ 出场率最高"))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GearKey {
+    Left,
+    Right,
+    Up,
+    Down,
+}
+
+/// 出装窗可见时轮询方向键（`GetAsyncKeyState` 只读，不抢游戏的按键）：
+/// ←/→ 在数据里有的全部出装路线间循环，↑ = 胜率最高那套，↓ = 出场率最高那套；
+/// 取按下沿触发并重推当前英雄出装。由独立 40ms 轮询线程调用（见 lib.rs）。
 pub fn poll_gear_keys(app: &tauri::AppHandle) {
     let state = app.state::<Shared>();
     let gear_on = state.engine.lock().unwrap().gear_geom.is_some();
@@ -539,33 +612,51 @@ pub fn poll_gear_keys(app: &tauri::AppHandle) {
         let mut e = state.engine.lock().unwrap();
         e.gear_key_left_down = false;
         e.gear_key_right_down = false;
+        e.gear_key_up_down = false;
+        e.gear_key_down_down = false;
         return;
     }
     let left = async_key_down(VK_LEFT);
     let right = async_key_down(VK_RIGHT);
-    let switched: Option<u8> = {
+    let up = async_key_down(VK_UP);
+    let down = async_key_down(VK_DOWN);
+    let action = {
         let mut e = state.engine.lock().unwrap();
         let l_edge = left && !e.gear_key_left_down;
         let r_edge = right && !e.gear_key_right_down;
+        let u_edge = up && !e.gear_key_up_down;
+        let d_edge = down && !e.gear_key_down_down;
         e.gear_key_left_down = left;
         e.gear_key_right_down = right;
-        if l_edge && e.gear_mode != 0 {
-            e.gear_mode = 0;
-            Some(0)
-        } else if r_edge && e.gear_mode != 1 {
-            e.gear_mode = 1;
-            Some(1)
+        e.gear_key_up_down = up;
+        e.gear_key_down_down = down;
+        // 同一拍多键同时按下时按 ↑ ↓ ← → 的优先级只取一个，避免跳两次
+        let key = if u_edge {
+            Some(GearKey::Up)
+        } else if d_edge {
+            Some(GearKey::Down)
+        } else if l_edge {
+            Some(GearKey::Left)
+        } else if r_edge {
+            Some(GearKey::Right)
         } else {
             None
+        };
+        match apply_gear_key(e.gear_sel, e.gear_route_len, e.gear_pr_idx, key) {
+            Some((new_sel, what)) => {
+                e.gear_sel = new_sel;
+                Some((what, new_sel + 1, e.gear_route_len))
+            }
+            None => None,
         }
     };
-    if let Some(m) = switched {
+    if let Some((what, pos, len)) = action {
         let s = state.settings.lock().unwrap().clone();
         let hero = {
             let e = state.engine.lock().unwrap();
             resolve_hero(&s, &e)
         };
-        log::info!("出装窗切换：{}", if m == 0 { "胜率最高" } else { "出场率最高" });
+        log::info!("出装窗切换：{}（第 {}/{} 套）", what, pos, len);
         if let Some(h) = hero {
             push_gear(app, h);
         }
@@ -3994,6 +4085,30 @@ mod tests {
         assert_eq!(gear_scale(1.5), 1.125);
         // 1080p 下窗口宽 237×0.75 = 177.75 CSS px
         assert!((GEAR_W_CSS * gear_scale(1.0) - 177.75).abs() < 1e-9);
+    }
+
+    #[test]
+    fn gear_keys_cycle_routes_and_jump_to_wr_or_pr_best() {
+        // 数据里 4 套路线：下标 0 = 胜率最高，2 = 出场率最高
+        let (len, pr) = (4usize, 2usize);
+        // ←/→ 循环：0 → 3 → 2 → 1 → 0
+        assert_eq!(apply_gear_key(0, len, pr, Some(GearKey::Left)), Some((3, "← 上一套")));
+        assert_eq!(apply_gear_key(3, len, pr, Some(GearKey::Left)), Some((2, "← 上一套")));
+        assert_eq!(apply_gear_key(0, len, pr, Some(GearKey::Right)), Some((1, "→ 下一套")));
+        assert_eq!(apply_gear_key(3, len, pr, Some(GearKey::Right)), Some((0, "→ 下一套")));
+        // ↑ 回胜率最高（0）；已在 0 时无动作
+        assert_eq!(apply_gear_key(2, len, pr, Some(GearKey::Up)), Some((0, "↑ 胜率最高")));
+        assert_eq!(apply_gear_key(0, len, pr, Some(GearKey::Up)), None);
+        // ↓ 回出场率最高（pr_idx）；已在则无动作
+        assert_eq!(apply_gear_key(1, len, pr, Some(GearKey::Down)), Some((2, "↓ 出场率最高")));
+        assert_eq!(apply_gear_key(2, len, pr, Some(GearKey::Down)), None);
+        // 只有 1 套：←/→ 不空转，↑/↓ 无处可跳
+        assert_eq!(apply_gear_key(0, 1, 0, Some(GearKey::Left)), None);
+        assert_eq!(apply_gear_key(0, 1, 0, Some(GearKey::Right)), None);
+        assert_eq!(apply_gear_key(0, 1, 0, Some(GearKey::Down)), None);
+        // 没数据 / 没按键
+        assert_eq!(apply_gear_key(0, 0, 0, Some(GearKey::Right)), None);
+        assert_eq!(apply_gear_key(1, len, pr, None), None);
     }
 
     #[test]
