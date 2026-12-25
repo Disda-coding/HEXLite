@@ -63,10 +63,17 @@ pub struct LivePlayerState {
     pub game_mode: String,
 }
 
+/// 轮询 `live_player_state` 复用的 agent：每秒新建 agent 会重新做 TLS 握手，
+/// 既多花几毫秒（会把 100ms 的 tick 拖到并发）又平白多耗 CPU。
+fn live_poll_agent() -> &'static ureq::Agent {
+    static AGENT: std::sync::OnceLock<ureq::Agent> = std::sync::OnceLock::new();
+    AGENT.get_or_init(|| live_agent(Duration::from_millis(300)))
+}
+
 /// 一次读取 `activeplayer` 的等级 + `gamestats` 的 gameTime / gameMode。
 /// 本地请求、无须鉴权；拿不到（不在对局 / 接口关了）返回 None，调用方据此退回固定轮询。
 pub fn live_player_state() -> Option<LivePlayerState> {
-    let agent = live_agent(Duration::from_millis(300));
+    let agent = live_poll_agent();
     let resp = agent.get("https://127.0.0.1:2999/liveclientdata/activeplayer").call().ok()?;
     let v: Value = resp.into_json().ok()?;
     let level = v.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;

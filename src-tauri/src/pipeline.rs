@@ -99,8 +99,9 @@ pub struct Engine {
     pub live_gate: LiveGate,
 }
 
-/// 「等级节点驱动」状态机（海克斯大乱斗强化选择固定出现在开局 / 3、7、11、15 级，
-/// 且只在自己阵亡后弹出）。战斗期待机只做低频探测，等级跨过节点或开局窗口才恢复全速。
+/// 「等级节点驱动」状态机（海克斯大乱斗强化选择固定出现在开局 3 级以及 7、11、15 级，
+/// 且只在自己阵亡后弹出）。**第一轮选完之前始终全速识别**（进游戏就开始识别，不做待机），
+/// 第一轮结束后战斗期才转低频探测，等等级跨过后续节点再恢复全速。
 #[derive(Clone)]
 pub struct LiveGate {
     /// 上一次真正去请求 Live API 的时刻（成功/失败都记）
@@ -113,8 +114,8 @@ pub struct LiveGate {
     pub game_time: Option<f64>,
     pub prev_game_time: Option<f64>,
     pub game_mode: String,
-    /// 开局（gameTime < 60s）这一轮是否已经触发过
-    pub opening_fired: bool,
+    /// 开局第一轮是否已经选完（finish_round 置 true）：之前始终全速，之后才允许待机低频
+    pub opening_done: bool,
     /// 待命：恢复全速探测；选完 / 超时后回待机
     pub armed: bool,
     pub armed_at: Option<Instant>,
@@ -130,7 +131,7 @@ impl Default for LiveGate {
             game_time: None,
             prev_game_time: None,
             game_mode: String::new(),
-            opening_fired: false,
+            opening_done: false,
             armed: false,
             armed_at: None,
         }
@@ -147,7 +148,7 @@ const LIVE_FRESH_MS: u64 = 3_500;
 const LIVE_IDLE_MS: u64 = 2_500;
 /// 待命状态最长保持时间：跨过等级后一直没阵亡/没选卡时，别整局都全速探测
 const LIVE_ARMED_TIMEOUT_MS: u64 = 120_000;
-/// 海克斯大乱斗弹出强化选择的等级节点（开局那轮另由 gameTime < 60s 覆盖）
+/// 海克斯大乱斗弹出强化选择的等级节点（开局 3 级那轮由「第一轮选完前全速」覆盖）
 const AUGMENT_LEVELS: [u32; 4] = [3, 7, 11, 15];
 
 impl Default for Engine {
@@ -1334,12 +1335,12 @@ impl OfferRef {
 /// 把一次 Live API 采样并入状态机。返回 (本次新进入待命, 是否待命超时退回待机)。
 /// 抽成纯函数便于单测；网络请求在 [`poll_live_gate`] 里做。
 fn apply_live_sample(g: &mut LiveGate, l: &crate::lcu::LivePlayerState, now: Instant) -> (bool, bool) {
-    // 新开一局：gameTime 大幅回退，重置本局节点记忆
+    // 新开一局：gameTime 大幅回退，重置本局节点记忆（第一轮重新按全速走）
     if let Some(pgt) = g.prev_game_time {
         if l.game_time >= 0.0 && l.game_time + 2.0 < pgt {
             g.armed = false;
             g.armed_at = None;
-            g.opening_fired = false;
+            g.opening_done = false;
             g.prev_level = Some(l.level);
         }
     }
@@ -1348,11 +1349,6 @@ fn apply_live_sample(g: &mut LiveGate, l: &crate::lcu::LivePlayerState, now: Ins
         if l.level > prev && AUGMENT_LEVELS.iter().any(|&th| prev < th && l.level >= th) {
             arm = true;
         }
-    }
-    // 开局那轮（3 级）：有的对局加载完 gameTime 已经在走，用对局时间兜底触发
-    if l.game_time >= 0.0 && l.game_time < 60.0 && !g.opening_fired {
-        g.opening_fired = true;
-        arm = true;
     }
     let mut newly_armed = false;
     let mut timed_out = false;
@@ -1423,8 +1419,33 @@ fn poll_live_gate(state: &Shared) {
     }
 }
 
+/// 同一时刻只允许一轮 tick / force_tick 在跑。
+///
+/// 主循环每 100ms spawn_blocking 一次 tick，前一轮只要超过 100ms（Live API 轮询、
+/// 截图排队、OCR 尖峰）就会两轮并发：两轮共用 engine 里的闸门缓存/fallback_probe/miss_count，
+/// 会出现「A 轮闸门刚写放行、B 轮探针还没就绪 → 判未通过 + 清空探针 → 连记 8 次 miss 误收窗」。
+/// 串行化后每 100ms 最多一轮；上一轮没完就直接跳过这次触发，交给下一拍。
+static TICK_RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+struct TickRunGuard;
+
+impl Drop for TickRunGuard {
+    fn drop(&mut self) {
+        TICK_RUNNING.store(false, std::sync::atomic::Ordering::Release);
+    }
+}
+
+fn try_begin_tick() -> Option<TickRunGuard> {
+    if TICK_RUNNING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        None
+    } else {
+        Some(TickRunGuard)
+    }
+}
+
 /// 执行一次识别周期（受轮询间隔节流）
 pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
+    let _run = try_begin_tick()?;
     let state = app.state::<Shared>();
     let s = state.settings.lock().unwrap().clone();
     // 游戏被别的窗口盖住：收起浮层并停手。置顶浮层不收会压在别人的窗口上，
@@ -1479,6 +1500,7 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
         // 待命（跨过节点）或正在收窗（in_round）一律走全速。
         let g = &e.live_gate;
         let live_idle = g.api_ok
+            && g.opening_done
             && !g.armed
             && g.last_poll
                 .map(|t| t.elapsed() < Duration::from_millis(LIVE_FRESH_MS))
@@ -1546,6 +1568,7 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
 
 /// 立即执行一次识别（忽略节流与帧缓存）
 pub fn force_tick(app: &tauri::AppHandle) -> Result<Recommendation> {
+    let _run = try_begin_tick().ok_or_else(|| anyhow::anyhow!("上一轮识别仍在进行，稍后再试"))?;
     if capture::game_window().is_none() {
         return Err(anyhow::anyhow!("游戏窗口没开，先开一局"));
     }
@@ -1710,7 +1733,8 @@ fn finish_round(app: &tauri::AppHandle, state: &Shared, picked: bool) {
         e.payload_conf = 0.0;
         e.confirmed_slots = 0;
         e.offer_ref = None;
-        // 这一轮选完：等级节点状态机回待机，等下一个节点（或安全网低频探测）
+        // 这一轮选完：第一轮结束后才允许待机；等级节点状态机回待机等下一个节点
+        e.live_gate.opening_done = true;
         e.live_gate.armed = false;
         e.live_gate.armed_at = None;
         (was_hero, in_round, e.overlay_visible, e.miss_count, e.hide_hint_misses)
@@ -1836,9 +1860,13 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
         // 「卡名行上数得到 3/4 张卡」，不需要靠强制放行兜任何东西。
         let due = force || since >= Duration::from_millis(120);
         let open = if due {
-            state.engine.lock().unwrap().last_detector_at = Some(now);
+            // 先跑闸门（内部会把 fallback_probe 写好），再发布 last_detector_at / last_gate_open。
+            // 反过来先写缓存时间的话，并发进来的下一轮 tick 会看到「结论=放行」但探针还没就绪，
+            // 裁不出块判成未通过并顺手把 fallback_probe 清空 → 4 卡界面被误收窗。
             let open = fallback_gate(state, (ax, ay, s.game_width as i32, s.game_height as i32));
-            state.engine.lock().unwrap().last_gate_open = open;
+            let mut e = state.engine.lock().unwrap();
+            e.last_detector_at = Some(now);
+            e.last_gate_open = open;
             open
         } else {
             state.engine.lock().unwrap().last_gate_open
@@ -4525,14 +4553,10 @@ mod tests {
             game_time,
             game_mode: "KIWI".into(),
         };
-        // 开局（gameTime < 60s）触发待命
-        let (newly, timed_out) = apply_live_sample(&mut g, &mk(3, 30.0), t0);
-        assert!(newly && g.armed && !timed_out);
-        // 选完一轮回待机后，开局触发只生效一次
-        g.armed = false;
-        g.armed_at = None;
-        let (newly, _) = apply_live_sample(&mut g, &mk(3, 45.0), t0 + Duration::from_secs(1));
-        assert!(!newly && !g.armed, "开局触发不应反复重置待命");
+        // 开局第一轮：不靠等级事件，opening_done=false 期间调用方始终全速；这里先记下 3 级基线
+        let (newly, _) = apply_live_sample(&mut g, &mk(3, 30.0), t0);
+        assert!(!newly && !g.armed);
+        assert!(!g.opening_done);
         // 等级跨过 7 → 待命
         let (newly, _) = apply_live_sample(&mut g, &mk(7, 200.0), t0 + Duration::from_secs(2));
         assert!(newly && g.armed);
@@ -4550,6 +4574,10 @@ mod tests {
             t0 + Duration::from_secs(4) + Duration::from_millis(LIVE_ARMED_TIMEOUT_MS + 1),
         );
         assert!(!newly && timed_out && !g.armed);
+        // 新开一局（gameTime 回退）→ 第一轮重置为全速阶段
+        g.opening_done = true;
+        let (_, _) = apply_live_sample(&mut g, &mk(1, 5.0), t0 + Duration::from_secs(500));
+        assert!(!g.opening_done);
     }
 }
 
