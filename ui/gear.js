@@ -68,7 +68,9 @@
 
     if (modeEl) {
       const tag = sel === wrIdx ? '胜率最高' : (sel === prIdx ? '出场率最高' : '出装');
-      modeEl.textContent = len > 1 ? `${tag} ${sel + 1}/${len} ↑↓←→` : tag;
+      modeEl.textContent = len > 1
+        ? `${tag} ${sel + 1}/${len} · ↑胜率 ↓出场 ←→切换`
+        : tag;
     }
     nameEl.textContent = d.hero.name || '未识别';
     wrEl.textContent = hw != null ? `全网 ${pct1(hw)}` + (d.hero.tier ? ` · ${d.hero.tier}` : '') : '';
