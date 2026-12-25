@@ -148,8 +148,9 @@ const LIVE_FRESH_MS: u64 = 3_500;
 const LIVE_IDLE_MS: u64 = 2_500;
 /// 待命状态最长保持时间：跨过等级后一直没阵亡/没选卡时，别整局都全速探测
 const LIVE_ARMED_TIMEOUT_MS: u64 = 120_000;
-/// 海克斯大乱斗弹出强化选择的等级节点（开局 3 级那轮由「第一轮选完前全速」覆盖）
-const AUGMENT_LEVELS: [u32; 4] = [3, 7, 11, 15];
+/// 海克斯大乱斗弹出强化选择的等级节点（开局 3 级那轮由「第一轮选完前全速」覆盖）。
+/// 21 级是「超级粉丝」套装：等级上限升到 21 并在 21 级额外给一个强化符文。
+const AUGMENT_LEVELS: [u32; 5] = [3, 7, 11, 15, 21];
 
 impl Default for Engine {
     fn default() -> Self {
@@ -4574,6 +4575,17 @@ mod tests {
             t0 + Duration::from_secs(4) + Duration::from_millis(LIVE_ARMED_TIMEOUT_MS + 1),
         );
         assert!(!newly && timed_out && !g.armed);
+        // 超级粉丝套装：15 → 20 不触发，20 → 21 级跨过 21 节点要待命（额外一个强化符文）
+        let (newly, _) = apply_live_sample(&mut g, &mk(20, 600.0), t0 + Duration::from_secs(200));
+        assert!(newly && g.armed, "11 → 20 跨过 15 级应待命");
+        g.armed = false;
+        g.armed_at = None;
+        let (newly, _) = apply_live_sample(&mut g, &mk(20, 605.0), t0 + Duration::from_secs(201));
+        assert!(!newly && !g.armed);
+        let (newly, _) = apply_live_sample(&mut g, &mk(21, 610.0), t0 + Duration::from_secs(202));
+        assert!(newly && g.armed, "跨过 21 级应恢复全速待命");
+        g.armed = false;
+        g.armed_at = None;
         // 新开一局（gameTime 回退）→ 第一轮重置为全速阶段
         g.opening_done = true;
         let (_, _) = apply_live_sample(&mut g, &mk(1, 5.0), t0 + Duration::from_secs(500));
