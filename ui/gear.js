@@ -4,6 +4,7 @@
   const wrEl = document.getElementById('gWr');
   const wr2El = document.getElementById('gWr2');
   const modeEl = document.getElementById('gMode');
+  const hintEl = document.getElementById('gHint');
   const dlEl = document.getElementById('gDl');
   const metaEl = document.getElementById('gMeta');
   const itsEl = document.getElementById('its');
@@ -68,10 +69,9 @@
 
     if (modeEl) {
       const tag = sel === wrIdx ? '胜率最高' : (sel === prIdx ? '出场率最高' : '出装');
-      modeEl.textContent = len > 1
-        ? `${tag} ${sel + 1}/${len} · ↑胜率 ↓出场 ←→切换`
-        : tag;
+      modeEl.textContent = len > 1 ? `${tag} ${sel + 1}/${len}` : tag;
     }
+    if (hintEl) hintEl.style.display = len > 1 ? '' : 'none';
     nameEl.textContent = d.hero.name || '未识别';
     wrEl.textContent = hw != null ? `全网 ${pct1(hw)}` + (d.hero.tier ? ` · ${d.hero.tier}` : '') : '';
 

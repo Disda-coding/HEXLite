@@ -47,11 +47,17 @@
     white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
   }
   #who i{flex:none;font-style:normal;font-size:10.5px;color:#f0c14b;font-weight:800;font-family:"Bahnschrift",monospace;}
-  /* 右侧：当前出装路线标签 + 方向键提示（标题在左、提示右对齐） */
+  /* 右侧：当前出装路线标签 + 序号（标题在左、标签右对齐，字号调大便于看清） */
   #gMode{
     margin-left:auto;flex:none;white-space:nowrap;
-    font-size:7.5px;font-weight:700;letter-spacing:.02em;
-    color:rgba(239,230,210,.62);font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+    font-size:10px;font-weight:800;letter-spacing:.02em;
+    color:#f0c14b;font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;
+  }
+  /* 标题行下方一行简短方向键说明，右对齐（太长会挤英雄名，保持精简） */
+  #gHint{
+    margin:-1px 0 3px;text-align:right;white-space:nowrap;
+    font-size:9px;font-weight:700;letter-spacing:.02em;line-height:1.25;
+    color:rgba(239,230,210,.72);font-family:"Microsoft YaHei UI","Microsoft YaHei",sans-serif;
   }
   #line{
     display:flex;align-items:baseline;gap:6px;
@@ -81,7 +87,8 @@
 </head>
 <body>
 <div id="box">
-  <div id="who"><b id="gName">—</b><i id="gWr"></i><span id="gMode">胜率最高 · ↑胜率 ↓出场 ←→切换</span></div>
+  <div id="who"><b id="gName">—</b><i id="gWr"></i><span id="gMode">胜率最高</span></div>
+  <div id="gHint">↑胜率 ↓出场 ←→切换</div>
   <div id="line"><span id="gWr2">—</span><span id="gDl"></span><span id="gMeta"></span></div>
   <div id="its"><div id="empty">正在读取出装…</div></div>
 </div>
