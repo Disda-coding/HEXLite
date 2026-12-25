@@ -53,11 +53,12 @@ fn main() {
 
     let keys = config::resolve_model("PP-OCRv5_mobile_rec_keys.txt").expect("找不到字典");
     let rec_model = config::resolve_model("PP-OCRv5_mobile_rec.onnx").expect("找不到 PP-OCRv5_mobile_rec.onnx");
-    let det_model = locator::default_model().expect("找不到 own-card-detector.onnx");
+    // 检测器可选：只喂小裁块（<1024 宽）时不需要它；本机没装 HexBox 时也能跑
+    let det_model = locator::default_model();
     let ort = config::resolve_ort_dll();
     println!("识别模型: {}", rec_model.display());
 
-    let mut det = locator::Detector::open(&det_model, ort.as_deref()).expect("加载检测器失败");
+    let mut det = det_model.as_ref().map(|p| locator::Detector::open(p, ort.as_deref()).expect("加载检测器失败"));
     let mut ocr = ocr::OcrEngine::new(&rec_model, &keys, ort.as_deref()).expect("加载 OCR 失败");
     let mut ocr_1t = ocr::OcrEngine::with_threads(&rec_model, &keys, ort.as_deref(), 1).expect("加载 OCR(1线程) 失败");
     let mut ocr_4t = ocr::OcrEngine::with_threads(&rec_model, &keys, ort.as_deref(), 4).expect("加载 OCR(4线程) 失败");
@@ -90,10 +91,14 @@ fn main() {
             ocr_ms.push(t.elapsed().as_secs_f64() * 1000.0);
             let fuzzy = hexlite_lib::matcher::match_augment(r.text.trim(), r.confidence, &cat, 78.0);
             let t = Instant::now();
-            let ctc_m = ctc_enc.score(&r.logp, r.classes, -6.0);
+            // 门槛传 -inf：把目录里绝对似然最高的候选原样打出来，再对照程序实际门槛 -12 判断
+            let ctc_m = ctc_enc.score(&r.logp, r.classes, f32::NEG_INFINITY);
             let ctc_ms = t.elapsed().as_secs_f64() * 1000.0;
+            // 「整帧什么都没读」这条路径的似然：裁块里没有文字时它接近 0
+            let t_len = if r.classes > 0 { r.logp.len() / r.classes } else { 0 };
+            let ll_blank: f32 = (0..t_len).map(|t| r.logp[t * r.classes]).sum();
             println!(
-                "  OCR {:>5.1}ms 逐字「{}」{:.2} → 模糊「{}」{:.0} | CTC「{}」{:.0} (margin {:.2}, {:.1}ms)",
+                "  OCR {:>5.1}ms 逐字「{}」{:.2} → 模糊「{}」{:.0} | CTC「{}」{:.0} (ll {:.2}, margin {:.2}, 空路径 {:.2}, {:.1}ms)",
                 ocr_ms.last().unwrap(),
                 r.text,
                 r.confidence,
@@ -101,7 +106,9 @@ fn main() {
                 fuzzy.as_ref().map(|m| m.score).unwrap_or(0.0),
                 ctc_m.as_ref().map(|m| m.label.as_str()).unwrap_or("—"),
                 ctc_m.as_ref().map(|m| m.score).unwrap_or(0.0),
+                ctc_m.as_ref().map(|m| m.best_ll).unwrap_or(0.0),
                 ctc_m.as_ref().map(|m| m.margin).unwrap_or(0.0),
+                ll_blank,
                 ctc_ms
             );
             crops_kept.push(rgb);
@@ -110,7 +117,7 @@ fn main() {
 
         // 检测器总耗时 + 其中 letterbox 预处理的耗时
         let t = Instant::now();
-        let centers = det.centers(&rgb).expect("检测失败");
+        let centers = det.as_mut().expect("整图模式需要 own-card-detector.onnx").centers(&rgb).expect("检测失败");
         det_ms.push(t.elapsed().as_secs_f64() * 1000.0);
         let t = Instant::now();
         let _ = letterbox_only(&rgb);
