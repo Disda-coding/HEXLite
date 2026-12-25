@@ -52,10 +52,18 @@ impl OcrEngine {
         }
         // 不限线程数时 ort 默认用满全部逻辑核心：在 20 线程机器上 OCR 一次会拉起 20 个
         // 工作线程和游戏抢核，墙钟反而被线程池同步拖慢（实测单张 38ms）。
+        //
+        // 关掉 intra/inter-op 自旋：ORT 默认在推理结束后让线程池空转抢核（allow_spinning=1），
+        // 战斗期 30 秒 0 条识别记录，3 个常驻线程仍各占 33% CPU（合计吃满 1 核）。
+        // 关掉后线程推理完就睡眠，代价是每次推理多一次唤醒（16→18ms 量级，感知不到）。
         let session = Session::builder()
             .context("创建 SessionBuilder 失败")?
             .with_intra_threads(threads.max(1))
             .context("设置 OCR 线程数失败")?
+            .with_intra_op_spinning(false)
+            .context("关闭 OCR intra-op 自旋失败")?
+            .with_inter_op_spinning(false)
+            .context("关闭 OCR inter-op 自旋失败")?
             .commit_from_file(model)
             .with_context(|| format!("加载 ONNX 模型失败: {}", model.display()))?;
         let keys: Vec<String> = std::fs::read_to_string(keys_file)

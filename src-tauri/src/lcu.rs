@@ -40,20 +40,53 @@ fn base64(input: &[u8]) -> String {
     out
 }
 
-/// 对局内「实时客户端数据」接口（http://127.0.0.1:2999，无需鉴权）。
-/// 比 LCU session 更可靠：进了游戏、甚至客户端最小化都还在，返回自己的英文英雄名。
-pub fn live_champion() -> Option<String> {
+/// 实时客户端数据（Live Client Data）用的本地 HTTPS agent；自签证书只连 127.0.0.1。
+fn live_agent(timeout: Duration) -> ureq::Agent {
     // 实机验证：国服的 Live Client Data 只开 HTTPS（自签证书），纯 http 一律拿不到数据
     let mut cfg = rustls::ClientConfig::builder()
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(AcceptAny))
         .with_no_client_auth();
     cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
-    let agent = ureq::AgentBuilder::new()
+    ureq::AgentBuilder::new()
         .tls_config(Arc::new(cfg))
-        .timeout(Duration::from_millis(700))
-        .build();
+        .timeout(timeout)
+        .build()
+}
 
+/// Live Client Data 里的对局状态（等级节点驱动用）。
+#[derive(Debug, Clone)]
+pub struct LivePlayerState {
+    pub level: u32,
+    /// 对局已进行秒数；gamestats 拿不到时为 -1
+    pub game_time: f64,
+    pub game_mode: String,
+}
+
+/// 一次读取 `activeplayer` 的等级 + `gamestats` 的 gameTime / gameMode。
+/// 本地请求、无须鉴权；拿不到（不在对局 / 接口关了）返回 None，调用方据此退回固定轮询。
+pub fn live_player_state() -> Option<LivePlayerState> {
+    let agent = live_agent(Duration::from_millis(300));
+    let resp = agent.get("https://127.0.0.1:2999/liveclientdata/activeplayer").call().ok()?;
+    let v: Value = resp.into_json().ok()?;
+    let level = v.get("level").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    if level == 0 {
+        return None;
+    }
+    let mut out = LivePlayerState { level, game_time: -1.0, game_mode: String::new() };
+    if let Ok(resp) = agent.get("https://127.0.0.1:2999/liveclientdata/gamestats").call() {
+        if let Ok(gs) = resp.into_json::<Value>() {
+            out.game_time = gs.get("gameTime").and_then(|x| x.as_f64()).unwrap_or(-1.0);
+            out.game_mode = gs.get("gameMode").and_then(|x| x.as_str()).unwrap_or("").to_string();
+        }
+    }
+    Some(out)
+}
+
+/// 对局内「实时客户端数据」接口（http://127.0.0.1:2999，无需鉴权）。
+/// 比 LCU session 更可靠：进了游戏、甚至客户端最小化都还在，返回自己的英文英雄名。
+pub fn live_champion() -> Option<String> {
+    let agent = live_agent(Duration::from_millis(700));
     for base in ["https://127.0.0.1:2999", "http://127.0.0.1:2999"] {
         // activeplayer 是首选；少数版本里 championName 为空，再用 playerlist 按自己名字反查
         if let Ok(resp) = agent

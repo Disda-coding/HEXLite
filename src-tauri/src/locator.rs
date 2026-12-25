@@ -26,8 +26,13 @@ impl Detector {
                 let _ = ort::init().commit();
             }
         }
+        // 同 OCR：关掉线程池自旋，避免检测器线程在推理结束后空转抢核
         let session = Session::builder()?
             .with_intra_threads(crate::ocr::DETECTOR_INTRA_THREADS)?
+            .with_intra_op_spinning(false)
+            .context("关闭检测器 intra-op 自旋失败")?
+            .with_inter_op_spinning(false)
+            .context("关闭检测器 inter-op 自旋失败")?
             .commit_from_file(model)
             .with_context(|| format!("加载卡牌检测模型失败: {}", model.display()))?;
         let input = session.inputs[0].name.clone();

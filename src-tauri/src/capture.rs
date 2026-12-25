@@ -596,16 +596,56 @@ where
     if now < until {
         return Err(anyhow!("截图冷却中（上一帧卡住），还需 {} ms", until - now));
     }
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let _ = tx.send(f());
-    });
+    // 常驻截图工作线程：以前每次探针都 std::thread::spawn 一个新线程（实测进程里
+    // 攒到 128~144 个线程，每 150ms 的条带探针都在付线程创建/销毁的开销）。
+    // 现在所有截图任务投给一个常驻 worker；只有它卡死超时（BitBlt 被锁屏/独占全屏
+    // 卡住）时才遗弃旧 worker、下一次重建 —— 仍然保留原来的超时保护语义。
+    let (tx, rx) = std::sync::mpsc::channel::<Result<RgbImage>>();
+    let mut pending: Option<Box<dyn FnOnce() -> Result<RgbImage> + Send>> = Some(Box::new(f));
+    let sent = {
+        let mut slot = capture_worker_slot().lock().unwrap_or_else(|p| p.into_inner());
+        let mut attempt = 0;
+        loop {
+            if slot.is_none() {
+                *slot = spawn_capture_worker();
+            }
+            let Some(w) = slot.as_ref() else {
+                break Err(anyhow!("无法启动截图工作线程"));
+            };
+            let job = CaptureJob {
+                f: pending.take().expect("截图任务已投递"),
+                reply: tx.clone(),
+            };
+            match w.tx.send(job) {
+                Ok(()) => break Ok(()),
+                Err(std::sync::mpsc::SendError(job)) => {
+                    // worker 已退出（不应发生，兜底）：拿回闭包、重建 worker 再投一次
+                    pending = Some(job.f);
+                    *slot = None;
+                    attempt += 1;
+                    if attempt >= 2 {
+                        break Err(anyhow!("截图工作线程已退出"));
+                    }
+                }
+            }
+        }
+    };
+    if let Err(err) = sent {
+        return Err(err);
+    }
     match rx.recv_timeout(Duration::from_millis(CAPTURE_TIMEOUT_MS)) {
         Ok(r) => {
             CAP_STUCK_STREAK.store(0, Ordering::Relaxed);
             r
         }
-        Err(_) => {
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            capture_worker_slot().lock().unwrap_or_else(|p| p.into_inner()).take();
+            Err(anyhow!("截图工作线程异常退出"))
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            // 旧 worker 可能永远卡在 BitBlt 里：从槽里摘掉（sender 随 drop，等它醒来
+            // 发现通道关闭会自行退出），下一轮会重建新 worker。
+            capture_worker_slot().lock().unwrap_or_else(|p| p.into_inner()).take();
             let streak = CAP_STUCK_STREAK.fetch_add(1, Ordering::Relaxed) + 1;
             // 连续卡住就指数退避（2s → 4s → 8s → 16s，上限 30s），别每轮再挂一个死线程
             let cool = (2000u64 << (streak.saturating_sub(1)).min(4)).min(30_000);
@@ -619,6 +659,37 @@ where
             Err(anyhow!("截图超时（BitBlt 卡住）"))
         }
     }
+}
+
+/// 投给常驻截图线程的一次任务
+struct CaptureJob {
+    f: Box<dyn FnOnce() -> Result<RgbImage> + Send>,
+    reply: std::sync::mpsc::Sender<Result<RgbImage>>,
+}
+
+struct CaptureWorker {
+    tx: std::sync::mpsc::Sender<CaptureJob>,
+}
+
+fn capture_worker_slot() -> &'static Mutex<Option<CaptureWorker>> {
+    static SLOT: std::sync::OnceLock<Mutex<Option<CaptureWorker>>> = std::sync::OnceLock::new();
+    SLOT.get_or_init(|| Mutex::new(None))
+}
+
+fn spawn_capture_worker() -> Option<CaptureWorker> {
+    let (tx, rx) = std::sync::mpsc::channel::<CaptureJob>();
+    std::thread::Builder::new()
+        .name("capture-worker".into())
+        .spawn(move || {
+            while let Ok(job) = rx.recv() {
+                // 闭包 panic 也要把结果回给调用方，否则调用方要干等 3 秒超时
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job.f))
+                    .unwrap_or_else(|_| Err(anyhow!("截图任务 panic")));
+                let _ = job.reply.send(res);
+            }
+        })
+        .ok()?;
+    Some(CaptureWorker { tx })
 }
 
 fn capture_rect_inner(x: i32, y: i32, w: i32, h: i32) -> Result<RgbImage> {

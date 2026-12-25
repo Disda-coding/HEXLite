@@ -93,7 +93,62 @@ pub struct Engine {
     pub confirmed_slots: usize,
     /// 连续多少帧画面签名没变（用于「没确认就再跑几帧、确认后立刻停止 OCR」）
     pub same_sig: u8,
+    /// 全部槽位确认时的对照图（卡面呼吸光效会让像素签名每帧都变，用 NCC 判「还是同一屏卡」）
+    pub offer_ref: Option<OfferRef>,
+    /// Live Client API 等级节点驱动的状态机
+    pub live_gate: LiveGate,
 }
+
+/// 「等级节点驱动」状态机（海克斯大乱斗强化选择固定出现在开局 / 3、7、11、15 级，
+/// 且只在自己阵亡后弹出）。战斗期待机只做低频探测，等级跨过节点或开局窗口才恢复全速。
+#[derive(Clone)]
+pub struct LiveGate {
+    /// 上一次真正去请求 Live API 的时刻（成功/失败都记）
+    pub last_poll: Option<Instant>,
+    /// 最近一次请求是否成功（失败即退回固定 150/300ms 轮询，不做硬依赖）
+    pub api_ok: bool,
+    pub level: Option<u32>,
+    /// 上一次成功读到的等级，用来判「跨过节点」
+    pub prev_level: Option<u32>,
+    pub game_time: Option<f64>,
+    pub prev_game_time: Option<f64>,
+    pub game_mode: String,
+    /// 开局（gameTime < 60s）这一轮是否已经触发过
+    pub opening_fired: bool,
+    /// 待命：恢复全速探测；选完 / 超时后回待机
+    pub armed: bool,
+    pub armed_at: Option<Instant>,
+}
+
+impl Default for LiveGate {
+    fn default() -> Self {
+        Self {
+            last_poll: None,
+            api_ok: false,
+            level: None,
+            prev_level: None,
+            game_time: None,
+            prev_game_time: None,
+            game_mode: String::new(),
+            opening_fired: false,
+            armed: false,
+            armed_at: None,
+        }
+    }
+}
+
+/// Live API 正常时的轮询周期（本地 HTTPS，<1ms）
+const LIVE_POLL_MS: u64 = 1_000;
+/// Live API 失败后的重试周期：别让不可用的接口每轮都卡一次超时
+const LIVE_POLL_FAIL_MS: u64 = 5_000;
+/// 超过这么久没成功轮询过就认为 Live API 数据过期，退回固定轮询
+const LIVE_FRESH_MS: u64 = 3_500;
+/// 待机（未到等级节点）时的低频安全网探测间隔：防特殊海克斯 / 规则改版多给一轮
+const LIVE_IDLE_MS: u64 = 2_500;
+/// 待命状态最长保持时间：跨过等级后一直没阵亡/没选卡时，别整局都全速探测
+const LIVE_ARMED_TIMEOUT_MS: u64 = 120_000;
+/// 海克斯大乱斗弹出强化选择的等级节点（开局那轮另由 gameTime < 60s 覆盖）
+const AUGMENT_LEVELS: [u32; 4] = [3, 7, 11, 15];
 
 impl Default for Engine {
     fn default() -> Self {
@@ -146,6 +201,8 @@ impl Default for Engine {
             payload_conf: 0.0,
             confirmed_slots: 0,
             same_sig: 0,
+            offer_ref: None,
+            live_gate: LiveGate::default(),
         }
     }
 }
@@ -1179,6 +1236,193 @@ fn signature(crops: &[Crop]) -> u64 {
     h
 }
 
+/// 「还是同一屏卡」的相似度阈值（归一化互相关 NCC）。
+/// 实测同一张卡在亮度 ×0.85~1.15 / gamma 0.85~1.15 下 NCC ≥0.998，±1px 位移 ≥0.82；
+/// 不同卡名之间 NCC ≤0.64。取 0.78 把「呼吸光效导致的像素变化」与「换了一组卡」分开。
+const OFFER_SAME_NCC: f32 = 0.78;
+
+/// 全部槽位确认时留存的卡面灰度缩略图（步长 4），用于判断还停留在同一屏卡。
+/// 呼吸光效让原始像素签名每帧都变，但字形结构不变 —— NCC 对整体亮度/对比度变化不敏感。
+pub struct OfferRef {
+    cards: Vec<CropRef>,
+}
+
+struct CropRef {
+    w: u32,
+    h: u32,
+    gray: Vec<f32>,
+    sum: f32,
+    norm: f32,
+}
+
+fn luma_at(img: &RgbImage, x: usize, y: usize) -> f32 {
+    let i = (y * img.width as usize + x) * 3;
+    let p = &img.data[i..i + 3];
+    (p[0] as u32 * 299 + p[1] as u32 * 587 + p[2] as u32 * 114) as f32 / 1000.0
+}
+
+impl CropRef {
+    fn new(img: &RgbImage) -> Self {
+        let (w, h) = (img.width as usize, img.height as usize);
+        let mut gray = Vec::new();
+        let mut sum = 0f32;
+        for y in (0..h).step_by(4) {
+            for x in (0..w).step_by(4) {
+                let v = luma_at(img, x, y);
+                gray.push(v);
+                sum += v;
+            }
+        }
+        let mean = if gray.is_empty() { 0.0 } else { sum / gray.len() as f32 };
+        let norm = gray.iter().map(|&v| (v - mean) * (v - mean)).sum::<f32>().sqrt();
+        Self { w: img.width, h: img.height, gray, sum, norm }
+    }
+
+    /// 与当前裁图在 ±1px 位移内取最大 NCC，抵消裁剪位置 1px 抖动。
+    fn similarity(&self, img: &RgbImage) -> f32 {
+        if img.width != self.w || img.height != self.h || self.gray.len() < 4 || self.norm <= 1e-3 {
+            return 0.0;
+        }
+        let (w, h) = (self.w as usize, self.h as usize);
+        let n = self.gray.len() as f32;
+        let mean_ref = self.sum / n;
+        let mut best = f32::NEG_INFINITY;
+        for dy in -1i32..=1 {
+            for dx in -1i32..=1 {
+                let mut sum = 0f32;
+                let mut sumsq = 0f32;
+                let mut dot = 0f32;
+                let mut k = 0usize;
+                for y in (0..h).step_by(4) {
+                    let yy = (y as i32 + dy).clamp(0, h as i32 - 1) as usize;
+                    for x in (0..w).step_by(4) {
+                        let xx = (x as i32 + dx).clamp(0, w as i32 - 1) as usize;
+                        let v = luma_at(img, xx, yy);
+                        let r = self.gray[k] - mean_ref;
+                        k += 1;
+                        sum += v;
+                        sumsq += v * v;
+                        dot += r * v;
+                    }
+                }
+                let var = sumsq - sum * sum / n;
+                if var <= 1e-3 {
+                    continue;
+                }
+                let ncc = dot / (self.norm * var.sqrt());
+                if ncc > best {
+                    best = ncc;
+                }
+            }
+        }
+        if best.is_finite() { best } else { 0.0 }
+    }
+}
+
+impl OfferRef {
+    fn new(crops: &[Crop]) -> Self {
+        Self { cards: crops.iter().map(|c| CropRef::new(&c.img)).collect() }
+    }
+
+    /// 当前这排裁图是否与留存的确认结果「还是同一屏卡」（全部卡都够像才算）
+    fn matches(&self, crops: &[Crop]) -> bool {
+        self.cards.len() == crops.len()
+            && self.cards.iter().zip(crops).all(|(r, c)| r.similarity(&c.img) >= OFFER_SAME_NCC)
+    }
+}
+
+/// 把一次 Live API 采样并入状态机。返回 (本次新进入待命, 是否待命超时退回待机)。
+/// 抽成纯函数便于单测；网络请求在 [`poll_live_gate`] 里做。
+fn apply_live_sample(g: &mut LiveGate, l: &crate::lcu::LivePlayerState, now: Instant) -> (bool, bool) {
+    // 新开一局：gameTime 大幅回退，重置本局节点记忆
+    if let Some(pgt) = g.prev_game_time {
+        if l.game_time >= 0.0 && l.game_time + 2.0 < pgt {
+            g.armed = false;
+            g.armed_at = None;
+            g.opening_fired = false;
+            g.prev_level = Some(l.level);
+        }
+    }
+    let mut arm = false;
+    if let Some(prev) = g.prev_level {
+        if l.level > prev && AUGMENT_LEVELS.iter().any(|&th| prev < th && l.level >= th) {
+            arm = true;
+        }
+    }
+    // 开局那轮（3 级）：有的对局加载完 gameTime 已经在走，用对局时间兜底触发
+    if l.game_time >= 0.0 && l.game_time < 60.0 && !g.opening_fired {
+        g.opening_fired = true;
+        arm = true;
+    }
+    let mut newly_armed = false;
+    let mut timed_out = false;
+    if arm {
+        newly_armed = !g.armed;
+        g.armed = true;
+        g.armed_at = Some(now);
+    } else if g.armed
+        && g.armed_at
+            .map(|t| now.duration_since(t) >= Duration::from_millis(LIVE_ARMED_TIMEOUT_MS))
+            .unwrap_or(false)
+    {
+        timed_out = true;
+        g.armed = false;
+        g.armed_at = None;
+    }
+    g.api_ok = true;
+    g.level = Some(l.level);
+    g.prev_level = Some(l.level);
+    g.game_time = Some(l.game_time);
+    g.prev_game_time = Some(l.game_time);
+    g.game_mode = l.game_mode.clone();
+    (newly_armed, timed_out)
+}
+
+/// 每 ~1s 读一次 Live Client API 的等级/对局时间，驱动「待机 / 待命」状态机。
+/// 网络请求在锁外做（本地 HTTPS，超时 300ms）；拿不到数据就退回固定 150/300ms 轮询。
+fn poll_live_gate(state: &Shared) {
+    let now = Instant::now();
+    {
+        let e = state.engine.lock().unwrap();
+        let g = &e.live_gate;
+        let wait = if g.api_ok { LIVE_POLL_MS } else { LIVE_POLL_FAIL_MS };
+        if g.last_poll.map(|t| now.duration_since(t) < Duration::from_millis(wait)).unwrap_or(false) {
+            return;
+        }
+    }
+    state.engine.lock().unwrap().live_gate.last_poll = Some(now);
+    let live = crate::lcu::live_player_state();
+    let mut e = state.engine.lock().unwrap();
+    let g = &mut e.live_gate;
+    match live {
+        Some(l) => {
+            let first_ok = !g.api_ok;
+            let (newly_armed, timed_out) = apply_live_sample(g, &l, now);
+            if newly_armed {
+                log::info!(
+                    "Live API 等级节点触发：{} 级 / 对局 {:.0}s → 恢复全速探测",
+                    l.level,
+                    l.game_time
+                );
+            }
+            if timed_out {
+                log::info!("Live API 待命 {}s 未走完一轮选卡 → 回待机低频探测", LIVE_ARMED_TIMEOUT_MS / 1000);
+            }
+            if first_ok {
+                log::info!("Live Client API 可用：{} 级 / 对局 {:.0}s / 模式 {}", l.level, l.game_time, l.game_mode);
+            }
+        }
+        None => {
+            if g.api_ok {
+                log::info!("Live Client API 不可用 → 退回固定轮询");
+            }
+            g.api_ok = false;
+            g.armed = false;
+            g.armed_at = None;
+        }
+    }
+}
+
 /// 执行一次识别周期（受轮询间隔节流）
 pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
     let state = app.state::<Shared>();
@@ -1199,6 +1443,11 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
     // 刻意在拿 engine 锁**之前**问：避免 engine → picker 的锁嵌套（picker 里
     // 也有拿 engine 锁的地方，虽然目前没有反向嵌套，但别给以后留坑）。
     let aram = in_aram_game();
+    // Live Client API 等级节点：每 ~1s 一次本地 HTTPS（<1ms）。
+    // 只在确实在大乱斗对局且游戏在前台时轮询；拿不到数据由状态机自动退回固定轮询。
+    if aram && capture::game_active() {
+        poll_live_gate(&state);
+    }
     let mut e = state.engine.lock().unwrap();
     if !e.enabled {
         return None;
@@ -1225,10 +1474,23 @@ pub fn tick(app: &tauri::AppHandle) -> Option<Recommendation> {
         // 刚见过卡位的 4 秒内仍走 150ms —— 那一刻正是「刷新后要尽快出推荐」的窗口，
         // 不能为了省 CPU 把响应拖慢。
         let calm_ms = if s.low_power_mode { 300 } else { 150 };
+        // 等级节点驱动：Live API 可用且不在待命窗口、也不在收尾阶段时，
+        // 战斗期只保留每 2.5s 一次的低频安全网探测（防特殊海克斯 / 规则改版）。
+        // 待命（跨过节点）或正在收窗（in_round）一律走全速。
+        let g = &e.live_gate;
+        let live_idle = g.api_ok
+            && !g.armed
+            && g.last_poll
+                .map(|t| t.elapsed() < Duration::from_millis(LIVE_FRESH_MS))
+                .unwrap_or(false);
         let interval_ms = if in_offer_window {
             150
         } else if aram {
-            calm_ms
+            if live_idle && !e.in_round {
+                LIVE_IDLE_MS
+            } else {
+                calm_ms
+            }
         } else {
             s.poll_interval_ms.clamp(150, 2000)
         };
@@ -1447,6 +1709,10 @@ fn finish_round(app: &tauri::AppHandle, state: &Shared, picked: bool) {
         e.last_conf = vec![0.0; e.last_conf.len().max(4)];
         e.payload_conf = 0.0;
         e.confirmed_slots = 0;
+        e.offer_ref = None;
+        // 这一轮选完：等级节点状态机回待机，等下一个节点（或安全网低频探测）
+        e.live_gate.armed = false;
+        e.live_gate.armed_at = None;
         (was_hero, in_round, e.overlay_visible, e.miss_count, e.hide_hint_misses)
     };
     if was_hero {
@@ -1764,6 +2030,21 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
             e.hero_rows.clear();
             drop(e);
             let _ = app.emit_to("overlay", "hero-clear", ());
+        }
+    }
+
+    // 全部槽位已确认 + 还是同一屏卡（卡面呼吸光效只改亮度、不改字形结构）：
+    // 直接沿用已上屏的结果，不再每帧重跑 OCR。离开选卡仍走闸门 + close_check 收窗；
+    // 重抽 / 刷新换了卡时 NCC 会掉到阈值以下，自然落回下面的完整识别流程。
+    if !force {
+        let same_offer = {
+            let e = state.engine.lock().unwrap();
+            e.in_round
+                && e.confirmed_slots >= crops.len()
+                && e.offer_ref.as_ref().map(|r| r.matches(&crops)).unwrap_or(false)
+        };
+        if same_offer {
+            return None;
         }
     }
 
@@ -2251,6 +2532,12 @@ fn run_cycle(app: &tauri::AppHandle, state: &Shared, s: &Settings, force: bool) 
     e.last_triple = Some(slots.clone());
     e.pending_triple = None;
     e.pending_triple_frames = 0;
+    // 全部槽位都确认了：留存这屏卡的灰度缩略图，供下一轮「同屏不再 OCR」比对
+    e.offer_ref = if slots.len() == crops.len() && slots.iter().all(|s| s.is_some()) {
+        Some(OfferRef::new(&crops))
+    } else {
+        None
+    };
     // 候选内容签名：三个槽位 + 轮次 + 英雄 + 分数，都没变就不重复推送（避免页面反复重绘闪烁）
     let payload = payload_sig(&slots, round, hero, &rec);
     let need_emit = e.last_payload != Some(payload);
@@ -4181,6 +4468,88 @@ mod tests {
         // 默认值必须是未固定，老 settings.json 反序列化后才不会乱跳
         let d = Settings::default();
         assert!(!d.gear_pinned);
+    }
+
+    /// 合成一张「带卡名笔画」的裁图：4 个 20×26 的字格，每个字格 5 段笔画由 bits 决定
+    fn fake_offer_crop(bits: u32) -> RgbImage {
+        let (w, h) = (120u32, 48u32);
+        let mut data = vec![12u8; (w * h * 3) as usize];
+        let strokes = [(0u32, 0u32, 18u32, 3u32), (0, 8, 3, 22), (15, 8, 3, 22), (0, 22, 18, 3), (7, 12, 4, 12)];
+        for ch in 0..4usize {
+            let x0 = 8 + ch as u32 * 28;
+            let y0 = 8u32;
+            for (b, &(bx, by, bw, bh)) in strokes.iter().enumerate() {
+                if bits & (1 << (ch * 5 + b)) != 0 {
+                    for y in y0 + by..y0 + by + bh {
+                        for x in x0 + bx..x0 + bx + bw {
+                            let i = ((y * w + x) * 3) as usize;
+                            data[i] = 235;
+                            data[i + 1] = 225;
+                            data[i + 2] = 205;
+                        }
+                    }
+                }
+            }
+        }
+        RgbImage { width: w, height: h, data }
+    }
+
+    /// 整图亮度线性缩放（模拟卡面呼吸光效）
+    fn scale_brightness(img: &RgbImage, num: u32, den: u32) -> RgbImage {
+        let data = img.data.iter().map(|&v| ((v as u32 * num) / den).min(255) as u8).collect();
+        RgbImage { width: img.width, height: img.height, data }
+    }
+
+    #[test]
+    fn offer_ref_ignores_breathing_brightness_but_detects_new_cards() {
+        let base = fake_offer_crop(0b10110_01101_11010_00111);
+        let reference = CropRef::new(&base);
+        // 呼吸光效：整体亮度 ±15% 仍是同一屏卡
+        for (num, den) in [(85u32, 100u32), (100, 100), (115, 100)] {
+            let v = scale_brightness(&base, num, den);
+            let s = reference.similarity(&v);
+            assert!(s >= OFFER_SAME_NCC, "亮度 {}/{} 下相似度应达标，实际 {:.3}", num, den, s);
+        }
+        // 换了一组卡名（笔画结构不同）→ 不能当成同一屏
+        let other = fake_offer_crop(0b01001_10010_00101_11000);
+        let s = reference.similarity(&other);
+        assert!(s < OFFER_SAME_NCC, "不同卡名不应判为同屏，实际 {:.3}", s);
+    }
+
+    #[test]
+    fn live_gate_arms_on_level_crossing_and_times_out() {
+        let t0 = Instant::now();
+        let mut g = LiveGate::default();
+        let mk = |level: u32, game_time: f64| crate::lcu::LivePlayerState {
+            level,
+            game_time,
+            game_mode: "KIWI".into(),
+        };
+        // 开局（gameTime < 60s）触发待命
+        let (newly, timed_out) = apply_live_sample(&mut g, &mk(3, 30.0), t0);
+        assert!(newly && g.armed && !timed_out);
+        // 选完一轮回待机后，开局触发只生效一次
+        g.armed = false;
+        g.armed_at = None;
+        let (newly, _) = apply_live_sample(&mut g, &mk(3, 45.0), t0 + Duration::from_secs(1));
+        assert!(!newly && !g.armed, "开局触发不应反复重置待命");
+        // 等级跨过 7 → 待命
+        let (newly, _) = apply_live_sample(&mut g, &mk(7, 200.0), t0 + Duration::from_secs(2));
+        assert!(newly && g.armed);
+        // 选完回待机，同等级不再触发；跨过 11 再触发
+        g.armed = false;
+        g.armed_at = None;
+        let (newly, _) = apply_live_sample(&mut g, &mk(7, 210.0), t0 + Duration::from_secs(3));
+        assert!(!newly && !g.armed);
+        let (newly, _) = apply_live_sample(&mut g, &mk(11, 300.0), t0 + Duration::from_secs(4));
+        assert!(newly && g.armed);
+        // 一直没走完一轮选卡：超过待命上限自动回待机
+        let (newly, timed_out) = apply_live_sample(
+            &mut g,
+            &mk(11, 420.0),
+            t0 + Duration::from_secs(4) + Duration::from_millis(LIVE_ARMED_TIMEOUT_MS + 1),
+        );
+        assert!(!newly && timed_out && !g.armed);
     }
 }
 
