@@ -22,17 +22,6 @@ pub fn match_augment(raw: &str, ocr_conf: f64, catalog: &Catalog, cutoff: f64) -
     if q.is_empty() {
         return None;
     }
-    // ⓪ 属性碎片：精确命中（含常见别名），碎片名统一带「碎片」后缀
-    if let Some(def) = crate::shards::canonical(&q) {
-        if let Some(&idx) = catalog.name_index.get(&normalize(def.name)) {
-            return Some(MatchResult {
-                augment_index: idx,
-                score: 100.0,
-                raw_text: raw.to_string(),
-                ocr_confidence: ocr_conf,
-            });
-        }
-    }
     // ① 别名表：变体 → 规范名 → 目录下标
     if let Some(canon) = aliases::lookup_canonical(raw) {
         if let Some(&idx) = catalog.name_index.get(&normalize(canon)) {
@@ -87,11 +76,6 @@ pub fn match_augment(raw: &str, ocr_conf: f64, catalog: &Catalog, cutoff: f64) -
         // 只来自官方名单、没有统计数据的条目单独走严格兜底，不参与普通模糊打分：
         // 否则候选池从 239 涨到 ~380，会把本来正确的答案抢走。
         if a.official_only {
-            continue;
-        }
-        // 碎片名只接受长度相近的原文：防止卡面描述里的「法术穿透」「魔法抗性」
-        // 这类短词凑到「法术穿透碎片」上变成确认命中
-        if a.shard && qlen + 2 < a.norm_name.chars().count() {
             continue;
         }
         let mut s = similarity(&q, &a.norm_name);

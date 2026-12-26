@@ -250,7 +250,6 @@ impl<F: Fn(String)> Progress<F> {
                     hex_score: None,
                     hex_wr: None,
                     official_only: false,
-                    shard: false,
                     norm_name: String::new(),
                     norm_slug: String::new(),
                 });
