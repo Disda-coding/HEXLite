@@ -38,6 +38,10 @@ pub struct Augment {
     /// 只来自官方 ARAM 名单、没有社区统计数据的条目：仅参与识别，不参与推荐打分
     #[serde(default)]
     pub official_only: bool,
+    /// 属性碎片（属性锻造器 / 超级粉丝 21 级奖励）：由 `shards::SHARDS` 注入，
+    /// 识别走同一套 OCR/多帧确认，推荐分由 `shards::score` 按英雄出装计算
+    #[serde(default)]
+    pub shard: bool,
     #[serde(skip)]
     pub norm_name: String,
     #[serde(skip)]
@@ -343,6 +347,7 @@ impl Catalog {
                 hex_score: None,
                 hex_wr: None,
                 official_only: true,
+                shard: false,
                 norm_name: nn,
                 norm_slug: String::new(),
             });
@@ -354,8 +359,35 @@ impl Catalog {
         }
     }
 
+    /// 把属性碎片名字并入识别目录（幂等，按 id/名字判重）。
+    fn merge_stat_shards(&mut self) {
+        for (i, d) in crate::shards::SHARDS.iter().enumerate() {
+            let nn = normalize(d.name);
+            if self.augments.iter().any(|a| normalize(&a.name) == nn) {
+                continue;
+            }
+            self.augments.push(Augment {
+                id: crate::shards::SHARD_ID_BASE + i as u64,
+                name: d.name.to_string(),
+                slug: String::new(),
+                quality: "shard".to_string(),
+                wr: 0.0,
+                pr: 0.0,
+                games: 0,
+                tier: None,
+                hex_score: None,
+                hex_wr: None,
+                official_only: false,
+                shard: true,
+                norm_name: nn,
+                norm_slug: String::new(),
+            });
+        }
+    }
+
     pub fn finalize(&mut self) {
         self.merge_official_aram();
+        self.merge_stat_shards();
         self.aug_by_id.clear();
         self.champ_by_id.clear();
         self.champ_norm.clear();

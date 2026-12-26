@@ -52,6 +52,12 @@ pub struct CandidateView {
     /// 低置信 / 阶段显著性标注
     #[serde(default)]
     pub delta_note: String,
+    /// 候选类型：`augment` = 强化符文；`shard` = 属性碎片（属性锻造器 / 超级粉丝 21 级）
+    #[serde(default)]
+    pub kind: String,
+    /// 属性碎片的效果说明（强化符文为空）
+    #[serde(default)]
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Serialize, Default)]
@@ -281,6 +287,8 @@ pub fn rank_all(catalog: &Catalog, hero_id: u64, limit: usize) -> Vec<CandidateV
             delta_source: ev.source.into(),
             confidence: ev.confidence,
             delta_note: ev.note,
+            kind: "augment".into(),
+            detail: String::new(),
         });
     }
     out.sort_by(|x, y| y.score.partial_cmp(&x.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -298,6 +306,39 @@ pub fn recommend(catalog: &Catalog, slots: Vec<Option<usize>>, opts: &Options) -
             Some(i) => {
                 let i = *i;
                 let a = &catalog.augments[i];
+                if a.shard {
+                    // 属性碎片：没有胜率样本，按英雄定位 + 当前出装算适配分；
+                    // 标签/配色等 3 张排完名后按名次给（推荐 / 可用 / 备选）
+                    let fit = crate::shards::score(catalog, opts.hero_id, &a.name).unwrap_or(50.0);
+                    cands.push(CandidateView {
+                        slot,
+                        augment_id: a.id,
+                        name: a.name.clone(),
+                        quality: "shard".into(),
+                        score: fit,
+                        rank: 0,
+                        label: String::new(),
+                        color: String::new(),
+                        wr: 0.0,
+                        games: 0,
+                        hex_score: None,
+                        hero_wr: None,
+                        hero_games: None,
+                        hero_delta: None,
+                        hero_delta_raw: None,
+                        hero_delta_z: None,
+                        hero_base: None,
+                        matched: true,
+                        raw_text: String::new(),
+                        match_score: 100.0,
+                        delta_source: "shard-fit".into(),
+                        confidence: None,
+                        delta_note: String::new(),
+                        kind: "shard".into(),
+                        detail: crate::shards::detail(&a.name).unwrap_or("").to_string(),
+                    });
+                    continue;
+                }
                 let base = base_score(a);
                 let ev = evaluate(catalog, a, opts.hero_id, opts.stage);
                 let score = (base + ev.adj).clamp(0.0, 100.0);
@@ -326,6 +367,8 @@ pub fn recommend(catalog: &Catalog, slots: Vec<Option<usize>>, opts: &Options) -
                     delta_source: ev.source.into(),
                     confidence: ev.confidence,
                     delta_note: ev.note,
+                    kind: "augment".into(),
+                    detail: String::new(),
                 });
             }
             None => cands.push(CandidateView {
@@ -352,6 +395,8 @@ pub fn recommend(catalog: &Catalog, slots: Vec<Option<usize>>, opts: &Options) -
                 delta_source: "base-only".into(),
                 confidence: None,
                 delta_note: String::new(),
+                kind: "augment".into(),
+                detail: String::new(),
             }),
         }
     }
@@ -364,6 +409,15 @@ pub fn recommend(catalog: &Catalog, slots: Vec<Option<usize>>, opts: &Options) -
     });
     for (r, &i) in order.iter().enumerate() {
         cands[i].rank = r + 1;
+        if cands[i].kind == "shard" {
+            let (label, color) = match r {
+                0 => ("推荐", "#2ecc71"),
+                1 => ("可用", "#f1c40f"),
+                _ => ("备选", "#95a5a6"),
+            };
+            cands[i].label = label.into();
+            cands[i].color = color.into();
+        }
     }
     cands.sort_by_key(|c| c.slot);
     let mut items: Vec<ItemView> = vec![];

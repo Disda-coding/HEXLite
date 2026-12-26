@@ -23,6 +23,7 @@ pub mod pipeline;
 pub mod preprocess;
 pub mod recommender;
 pub mod selftest;
+pub mod shards;
 pub mod stability;
 pub mod update;
 pub mod wgc;

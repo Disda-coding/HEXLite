@@ -59,6 +59,7 @@
     if (q === 'prismatic') return { cls: 'prismatic', txt: '棱彩' };
     if (q === 'gold') return { cls: 'gold', txt: '黄金' };
     if (q === 'silver') return { cls: 'silver', txt: '白银' };
+    if (q === 'shard') return { cls: 'shard', txt: '属性碎片' };
     return { cls: '', txt: q || '—' };
   }
   function labelCls(l) {
@@ -69,6 +70,23 @@
 
   function ticket(c, heroName, heroBase) {
     const q = quality(c.quality);
+
+    // 属性碎片（属性锻造器 / 超级粉丝 21 级）：没有胜率统计，不显示百分比，
+    // 只展示名次、推荐标签与属性说明（具体数值由游戏卡面给出，分银/金/棱彩三档）
+    if (c.kind === 'shard') {
+      const rankCls = c.rank === 1 ? 'r1' : c.rank === 2 ? 'r2' : 'r3';
+      const rankTxt = c.rank === 1 ? '①' : c.rank === 2 ? '②' : '③';
+      return `<article class="tk ${rankCls}">
+        <div class="rk">${rankTxt}</div>
+        <div class="hd">
+          <span class="nm">${esc(c.name)}</span>
+          <span class="q shard">属性碎片</span>
+        </div>
+        <div class="sc"><span class="tag ${labelCls(c.label)}">${esc(c.label || '—')}</span></div>
+        <div class="rw shard-ef"><b>${esc(c.detail || '')}</b></div>
+        ${c.rank === 1 ? '<span class="pick">选它</span>' : ''}
+      </article>`;
+    }
 
     if (!c.matched) {
       return `<article class="tk unk">
@@ -244,7 +262,7 @@
     if (benchOn) return;
     if (!rec || !rec.candidates || !rec.candidates.length) { dbg('render 收到空数据'); return; }
     // 内容没变就不重绘（防止轮询反复重绘造成闪烁）
-    const sig = JSON.stringify(rec.candidates.map((c) => [c.slot, c.name, c.rank, Math.round(c.score * 10), c.hero_wr, c.hero_delta_raw == null ? null : Math.round(c.hero_delta_raw * 1000), c.hero_delta_z == null ? null : Math.round(c.hero_delta_z * 10), c.raw_text, Math.round((c.match_score == null ? 100 : c.match_score))])) + '|' + rec.round + '|' + rec.hero_name + '|' + (rec.hero_base == null ? '' : rec.hero_base) + '|' + (rec.items || []).length;
+    const sig = JSON.stringify(rec.candidates.map((c) => [c.slot, c.name, c.rank, c.kind || '', c.detail || '', c.label || '', Math.round(c.score * 10), c.hero_wr, c.hero_delta_raw == null ? null : Math.round(c.hero_delta_raw * 1000), c.hero_delta_z == null ? null : Math.round(c.hero_delta_z * 10), c.raw_text, Math.round((c.match_score == null ? 100 : c.match_score))])) + '|' + rec.round + '|' + rec.hero_name + '|' + (rec.hero_base == null ? '' : rec.hero_base) + '|' + (rec.items || []).length;
     if (sig === lastSig) return;
     const first = !lastSig;
     lastSig = sig;
@@ -253,12 +271,15 @@
     dbg('render ' + rec.candidates.length + ' 项');
 
     const cands = rec.candidates.slice().sort((a, b) => a.slot - b.slot);
+    const shardMode = cands.every((c) => c.kind === 'shard');
     head.innerHTML =
       `<b>${esc(rec.hero_name || '英雄未知')}</b>` +
       // 基线：卡上的 ▲/▼ 就是跟它比的。不写出来的话「51% 配绿色 ▼」看起来像 bug
       // （德莱文基线 51.7%，小蜜蜂本英雄 50.5% → 确实 −1.1%）。
-      (rec.hero_base == null ? '' : `<i>基线 ${pct(rec.hero_base)}</i>`) +
-      `<i>第 ${rec.round || 1} 轮</i>` +
+      // 属性碎片没有胜率基线，改标类型与推荐依据
+      (shardMode
+        ? `<i>属性碎片 · 按英雄定位与当前出装推荐</i>`
+        : (rec.hero_base == null ? '' : `<i>基线 ${pct(rec.hero_base)}</i>`) + `<i>第 ${rec.round || 1} 轮</i>`) +
       `<i>${esc(rec.patch || '')}</i>` +
       `<i>${rec.elapsed_ms ? rec.elapsed_ms.toFixed(0) + 'ms' : ''}</i>`;
 
