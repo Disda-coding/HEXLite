@@ -857,17 +857,36 @@ body{background:var(--paper);background-image:none;}
 .band-m div{border-right:1px solid var(--line);padding:2px 0;}
 .band-m b{font-size:25px;font-weight:650;letter-spacing:-.01em;font-variant-numeric:tabular-nums;}
 .band-m span{font-size:10.5px;letter-spacing:.02em;color:var(--ink-3);}
-.band-r{border-left:1px solid var(--line);padding-left:26px;gap:8px;}
+.band-r{border-left:1px solid var(--line);padding-left:26px;gap:6px;}
 .band-r .lead{font-size:9.5px;letter-spacing:.12em;color:var(--ink-3);text-transform:none;}
+/* 这次认到的：与推荐列表 .pk 同一套行样式（无底框、细线分隔、前三名序号同色） */
+.slots{gap:0;}
 .slot{
-  border:1px solid var(--line);border-radius:var(--r-sm);background:#fff;
-  padding:5px 9px;min-height:28px;
+  grid-template-columns:18px minmax(0,1fr) auto;column-gap:9px;align-items:center;
+  border:0;border-bottom:1px solid var(--line-2);border-radius:0;background:transparent;
+  padding:7px 2px;min-height:0;
 }
-.slot b{font-size:9.5px;color:#b3aaa0;}
-.slot span{font-family:inherit;font-size:12px;}
-.slot i{font-size:9px;}
-.slot.hit{border-color:#cfe3d5;background:#f2f7f3;}
-.slot.empty span{color:var(--ink-3);}
+.slot:hover{background:#fbf9f6;}
+.slot b{
+  font-family:"Bahnschrift",monospace;font-size:10.5px;font-weight:600;
+  letter-spacing:0;line-height:1;color:#b3aaa0;font-variant-numeric:tabular-nums;
+}
+.slot:nth-child(1) b{color:var(--rust);}
+.slot:nth-child(2) b{color:#a1761b;}
+.slot:nth-child(3) b{color:var(--pine);}
+.slot span{
+  font-family:inherit;font-size:12.5px;font-weight:600;line-height:1.3;color:var(--ink);
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
+.slot i{
+  font-family:"Bahnschrift","Cascadia Mono",monospace;font-style:normal;
+  font-size:15px;font-weight:700;line-height:1;letter-spacing:0;text-align:right;
+  color:var(--ink);font-variant-numeric:tabular-nums;
+}
+.slot i.ok{color:var(--pine);}
+.slot.hit{background:transparent;border-color:transparent;border-bottom-color:var(--line-2);}
+.slot.empty b{color:#c9c3b8;}
+.slot.empty span{color:var(--ink-3);font-weight:400;}
 
 /* ---- 卡片 ---- */
 .grid{gap:18px;padding:18px 0 20px;}
@@ -1222,7 +1241,8 @@ table.roster td.nm{gap:9px;}
   .band{grid-template-columns:200px minmax(0,1fr);}
   .band-r{grid-column:1 / -1;border-left:0;border-top:1px dotted rgba(23,19,14,.4);
     padding:14px 0 0;margin-top:14px;flex-direction:row;align-items:center;gap:14px;}
-  .band-r .slots{flex:1;grid-template-columns:repeat(3,1fr);}
+  .band-r .slots{flex:1;grid-template-columns:repeat(3,1fr);column-gap:18px;}
+  .band-r .slot{border-bottom:0;padding:1px 0;}
   .s8,.s7,.s5,.s4{grid-column:span 12;}
   .machine{grid-template-columns:190px minmax(0,1fr);}
 }
