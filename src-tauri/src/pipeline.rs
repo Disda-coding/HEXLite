@@ -805,7 +805,16 @@ pub struct FallbackProbe {
 /// 放宽到 `r-b>=20 && g-b>=8` 后「夺金」量到 433（2 倍余量），
 /// 3/4 卡夹具与选人/客户端负样本（bench_*.jpg）上的簇数、布局结论不变。
 fn is_title_gold(r: i32, g: i32, b: i32) -> bool {
-    r >= 140 && r >= g && r - b >= 20 && g - b >= 8
+    // ① 暖白/金色（普通三选一实测 240,230,210：r-b=30 / g-b=20）
+    if r >= 140 && r >= g && r - b >= 20 && g - b >= 8 {
+        return true;
+    }
+    // ② 更冷的银白：「超级粉丝」21 级奖励选卡（2026-12-30 实测 226,219,209：r-b=17 / g-b=10）。
+    //    这类卡面偏蓝、卡名更白，① 的 r-b≥20 只差 3 个点 → 三张卡名全被丢、整轮被闸门拦下
+    //    （现象：21 级额外强化符文这轮永远不出推荐，日志里连「兜底闸门」都没有）。
+    //    只放宽到「亮、略暖、几乎不带蓝」的银白，仍要求 r≥g 且 g 不明显低于 b，
+    //    不把灰白 UI / 蓝色发光边框当成卡名（边框还会被整列同色的竖线规则剔掉）。
+    r >= 190 && g >= 180 && b >= 170 && r >= g && g + 4 >= b && r - b >= 10
 }
 
 /// 按值接收裁剪图：调用方拿到的 `capture_rect` / `grab_rect_of` 结果都是新图，
@@ -4514,6 +4523,47 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// 2026-12-30 实机（2560×1440，「超级粉丝」21 级奖励选卡：点亮他们！/ 侵蚀 / 杀意翻涌）。
+    ///
+    /// 这块卡面的卡名是偏冷的银白 `(226,219,209)`（r-b=17 / g-b=10），旧判据 `r-b>=20` 一个像素都不过：
+    /// `title_cluster_spans` 数到 0 簇 → 兜底闸门整轮拦下（日志里没有「兜底闸门」/「识别完成」）。
+    /// `is_title_gold` 加银白分支后应量到 3 张卡，并且裁框居中、`looks_like_offer` 放行。
+    #[test]
+    fn real_strip_with_superfans_cold_white_title_matches_layout() {
+        let p = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/offer_strip_3cards_superfans_2560x200.png");
+        let img = image::ImageReader::open(&p).expect("夹具应存在").decode().expect("解码失败").to_rgb8();
+        let (w, h) = img.dimensions();
+        assert_eq!((w, h), (2560, 200));
+        let raw = img.into_raw();
+        let (rw, rh) = (2560i32, 1440i32);
+        let fs = resolution_scale(rh);
+        let sy = (433.0 * rh as f64 / 1080.0).round() as i32 - (8.0 * rh as f64 / 1080.0).round() as i32; // 566
+        let sh = (((47.0 * rh as f64 / 1080.0).round() as i32).max(12) + 2 * (8.0 * rh as f64 / 1080.0).round() as i32).min(rh - sy);
+        let (_, fh) = offer_crop_size(rh);
+        let extra_bot = (10.0 * fs).round() as i32;
+        let band_y = 540i32;
+        let band_h = (sy + sh + extra_bot - band_y).min(200).max(fh);
+        let band = RgbImage { width: w, height: band_h as u32, data: raw[..band_h as usize * w as usize * 3].to_vec() };
+        let probe = probe_from_band(band, (0, 0, rw, rh), band_y, sy - band_y, sh).expect("应量到 3 张卡位");
+        assert_eq!(probe.cards.len(), 3, "{:?}", probe.cards);
+        for (c, want) in probe.cards.iter().zip([789i32, 1280, 1771]) {
+            assert!((c.cx - want).abs() <= 8, "卡中心 {c:?} 应对上布局 {want}");
+        }
+        let crops = fallback_crops_from_probe(&probe);
+        assert_eq!(crops.len(), 3);
+        for (i, (im, _)) in crops.iter().enumerate() {
+            let c = title_row_center(im, &[(0, im.width as i32 - 1)]).expect("裁框里应有标题字");
+            assert!((c - fh as f32 / 2.0).abs() <= 4.0, "第{i}块: 标题行质心 {c:.1} 应居中于 {}", fh as f32 / 2.0);
+        }
+        // 下游 `analyze` 数金/银白像素的占比也必须过闸门（否则 get 到卡位仍会被 looks_like_offer 拒掉）
+        let cand: Vec<Crop> = crops.iter().map(|(im, _)| analyze(im.clone())).collect();
+        for (i, c) in cand.iter().enumerate() {
+            eprintln!("crop {i}: mean={:.1} std={:.1} gold={:.4}", c.mean, c.std, c.gold);
+        }
+        assert!(looks_like_offer(&cand), "银白卡名也应被判成三选一界面");
     }
 
     /// 2026-12-25 实机（2560×1440，三选一：战争交响乐 / 利刃华尔兹 / 夺金）。
